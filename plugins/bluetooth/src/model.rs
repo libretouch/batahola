@@ -1,0 +1,667 @@
+//! Pure logic: BlueZ property maps and device state turned into Batahola
+//! types, with no D-Bus connection anywhere in sight.
+//!
+//! Everything here operates on plain Rust values — `String`, `bool`,
+//! `HashMap<String, OwnedValue>` — so it is exercised directly in tests
+//! without a system bus, a session bus, or a phone. [`crate::bluez`] and
+//! [`crate::handler`] are the thin layer that feeds real BlueZ data through
+//! this module.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use batahola_core::{
+    ClockClass, MixMode, PlaybackStatus, SampleRate, SourceCapabilities, SourceId, StreamFormat,
+    TrackMetadata,
+    audio::{ChannelLayout, SampleFormat},
+};
+use batahola_ipc::{SourceDescriptor, StreamFormatWire};
+use zbus::zvariant::OwnedValue;
+
+/// The A2DP Source UUID. A *phone* advertising this is a Batahola source —
+/// this speaker is the sink, so we only care about devices offering to send
+/// us audio, not the (rarer) reverse.
+pub const A2DP_SOURCE_UUID: &str = "0000110a-0000-1000-8000-00805f9b34fb";
+
+/// A BlueZ property map as delivered by `GetManagedObjects`, `InterfacesAdded`,
+/// or a `PropertiesChanged` delta.
+pub type PropMap = HashMap<String, OwnedValue>;
+
+fn get_string(map: &PropMap, key: &str) -> Option<String> {
+    let value = map.get(key)?.try_clone().ok()?;
+    String::try_from(value).ok().filter(|s| !s.is_empty())
+}
+
+fn get_bool(map: &PropMap, key: &str) -> Option<bool> {
+    let value = map.get(key)?.try_clone().ok()?;
+    bool::try_from(value).ok()
+}
+
+fn get_u32(map: &PropMap, key: &str) -> Option<u32> {
+    let value = map.get(key)?.try_clone().ok()?;
+    u32::try_from(value).ok()
+}
+
+fn get_string_vec(map: &PropMap, key: &str) -> Option<Vec<String>> {
+    let value = map.get(key)?.try_clone().ok()?;
+    Vec::<String>::try_from(value).ok()
+}
+
+/// Turn a device address into a valid, stable Batahola source id.
+///
+/// `AA:BB:CC:DD:EE:FF` becomes `bt_AA_BB_CC_DD_EE_FF`. Anything that is not
+/// ASCII-alphanumeric or an underscore is dropped rather than kept, so even a
+/// malformed address (extra separators, stray characters) still yields a
+/// legal D-Bus name element instead of a source that fails to register.
+#[must_use]
+pub fn source_id_for_address(address: &str) -> SourceId {
+    let sanitized: String = address
+        .chars()
+        .map(|c| if c == ':' { '_' } else { c })
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    SourceId::new(format!("bt_{sanitized}"))
+}
+
+/// AVRCP `Status` string to [`PlaybackStatus`].
+///
+/// An unrecognised string decodes as [`PlaybackStatus::Stopped`] — the same
+/// conservative choice `PlaybackStatus` itself defaults to — rather than
+/// leaving stale "playing" state visible to a control surface.
+#[must_use]
+pub fn status_from_avrcp(status: &str) -> PlaybackStatus {
+    match status {
+        "playing" => PlaybackStatus::Playing,
+        "paused" => PlaybackStatus::Paused,
+        // "stopped", "forward-seek", "reverse-seek", "error", and anything
+        // this build has never heard of all collapse to the same safe state.
+        _ => PlaybackStatus::Stopped,
+    }
+}
+
+/// BlueZ `MediaPlayer1.Track` (`a{sv}`) to [`TrackMetadata`].
+///
+/// Never fails; an absent or wrongly typed field is simply omitted, matching
+/// the leniency of [`batahola_ipc::metadata::decode`]. A `Duration` of zero —
+/// BlueZ's way of saying "unknown length", which live radio-style AVRCP
+/// sources sometimes report — is treated the same as an absent one: live.
+#[must_use]
+pub fn track_from_bluez(track: &PropMap) -> TrackMetadata {
+    let duration = get_u32(track, "Duration")
+        .filter(|ms| *ms > 0)
+        .map(|ms| Duration::from_millis(u64::from(ms)));
+
+    TrackMetadata {
+        title: get_string(track, "Title"),
+        artist: get_string(track, "Artist"),
+        album: get_string(track, "Album"),
+        genre: get_string(track, "Genre"),
+        track_number: get_u32(track, "TrackNumber"),
+        duration,
+        ..TrackMetadata::default()
+    }
+}
+
+/// A BlueZ device's playable state, assembled from `org.bluez.Device1`
+/// properties.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceState {
+    pub address: String,
+    pub alias: Option<String>,
+    pub name: Option<String>,
+    pub connected: bool,
+    pub uuids: Vec<String>,
+}
+
+impl DeviceState {
+    /// Build state from a full `Device1` property set, as delivered by
+    /// `GetManagedObjects` or `InterfacesAdded`.
+    #[must_use]
+    pub fn from_properties(props: &PropMap) -> Self {
+        let mut state = Self::default();
+        state.apply(props);
+        state
+    }
+
+    /// Merge a partial (or full) property set. A key that is absent leaves
+    /// the existing value untouched, which is what a `PropertiesChanged`
+    /// delta needs — it only carries what changed.
+    pub fn apply(&mut self, props: &PropMap) {
+        if let Some(address) = get_string(props, "Address") {
+            self.address = address;
+        }
+        if let Some(alias) = get_string(props, "Alias") {
+            self.alias = Some(alias);
+        }
+        if let Some(name) = get_string(props, "Name") {
+            self.name = Some(name);
+        }
+        if let Some(connected) = get_bool(props, "Connected") {
+            self.connected = connected;
+        }
+        if let Some(uuids) = get_string_vec(props, "UUIDs") {
+            self.uuids = uuids;
+        }
+    }
+
+    #[must_use]
+    pub fn source_id(&self) -> SourceId {
+        source_id_for_address(&self.address)
+    }
+
+    /// Whether the device offers the A2DP Source role — i.e. it is a phone
+    /// that can send us audio, not merely a sink we could send audio to.
+    #[must_use]
+    pub fn is_a2dp_source(&self) -> bool {
+        self.uuids
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(A2DP_SOURCE_UUID))
+    }
+
+    /// Whether this device should currently be advertised as a Batahola
+    /// source.
+    #[must_use]
+    pub fn is_playable(&self) -> bool {
+        self.connected && self.is_a2dp_source()
+    }
+
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        self.alias
+            .clone()
+            .or_else(|| self.name.clone())
+            .unwrap_or_else(|| self.address.clone())
+    }
+
+    /// The [`SourceDescriptor`] this device advertises while playable.
+    #[must_use]
+    pub fn descriptor(&self) -> SourceDescriptor {
+        let capabilities = SourceCapabilities::PLAY
+            | SourceCapabilities::PAUSE
+            | SourceCapabilities::NEXT
+            | SourceCapabilities::PREVIOUS
+            | SourceCapabilities::REMOTE_DRIVEN;
+
+        let format = StreamFormat {
+            rate: SampleRate::new(44_100).expect("44100 Hz is within the supported range"),
+            channels: ChannelLayout::Stereo,
+            sample_format: SampleFormat::F32,
+            // The single most important field on this descriptor: the
+            // phone's crystal drifts against the DAC. Anything but
+            // `RemoteClocked` produces audio that plays fine for minutes and
+            // then glitches once the drift accumulates past the buffer.
+            clock: ClockClass::RemoteClocked,
+        };
+
+        SourceDescriptor {
+            id: self.source_id().to_string(),
+            display_name: self.display_name(),
+            capabilities: capabilities.bits(),
+            format: StreamFormatWire::from(format),
+            icon_name: String::new(),
+            default_mix: MixMode::Exclusive.as_u8(),
+        }
+    }
+}
+
+/// Tracks every BlueZ device and AVRCP player this plugin currently knows
+/// about, keyed by D-Bus object path — the identity BlueZ itself uses, and
+/// the only one guaranteed stable across `InterfacesAdded`/`Removed` and
+/// `PropertiesChanged`.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceRegistry {
+    devices: HashMap<String, DeviceState>,
+    /// AVRCP player object paths. BlueZ nests a device's player under the
+    /// device's own path (`.../dev_AA_BB_.../player0`), which is what lets us
+    /// associate one with the other without an extra property lookup.
+    players: HashSet<String>,
+}
+
+impl DeviceRegistry {
+    pub fn upsert_device(&mut self, path: impl Into<String>, state: DeviceState) {
+        self.devices.insert(path.into(), state);
+    }
+
+    /// Merge a property delta into an already-known device. A device that is
+    /// not yet known is created first — defensive against a `PropertiesChanged`
+    /// racing ahead of our own bookkeeping.
+    pub fn apply_device_properties(&mut self, path: &str, props: &PropMap) {
+        self.devices
+            .entry(path.to_owned())
+            .or_default()
+            .apply(props);
+    }
+
+    /// Removes the device and any player nested under its path.
+    pub fn remove_device(&mut self, path: &str) {
+        self.devices.remove(path);
+        let prefix = format!("{path}/");
+        self.players.retain(|p| !p.starts_with(&prefix));
+    }
+
+    pub fn upsert_player(&mut self, path: impl Into<String>) {
+        self.players.insert(path.into());
+    }
+
+    pub fn remove_player(&mut self, path: &str) {
+        self.players.remove(path);
+    }
+
+    #[must_use]
+    pub fn device(&self, path: &str) -> Option<&DeviceState> {
+        self.devices.get(path)
+    }
+
+    #[must_use]
+    pub fn device_paths(&self) -> Vec<String> {
+        self.devices.keys().cloned().collect()
+    }
+
+    #[must_use]
+    pub fn player_paths(&self) -> Vec<String> {
+        self.players.iter().cloned().collect()
+    }
+
+    /// The player nested under `device_path`, if its `MediaPlayer1` has
+    /// appeared yet. `None` is a normal, temporary state: a device can be
+    /// `Connected` before AVRCP finishes negotiating.
+    #[must_use]
+    pub fn player_for_device(&self, device_path: &str) -> Option<&str> {
+        let prefix = format!("{device_path}/");
+        self.players
+            .iter()
+            .find(|p| p.starts_with(&prefix))
+            .map(String::as_str)
+    }
+
+    /// The device that owns `player_path`, found by path nesting rather than
+    /// arrival order — so it does not matter whether `Device1` or
+    /// `MediaPlayer1` showed up first.
+    #[must_use]
+    pub fn device_for_player(&self, player_path: &str) -> Option<(&str, &DeviceState)> {
+        self.devices
+            .iter()
+            .find(|(path, _)| player_path.starts_with(&format!("{path}/")))
+            .map(|(path, state)| (path.as_str(), state))
+    }
+
+    /// The device path advertising `source_id`, if any.
+    #[must_use]
+    pub fn device_path_for_source(&self, source_id: &SourceId) -> Option<&str> {
+        self.devices
+            .iter()
+            .find(|(_, state)| state.source_id() == *source_id)
+            .map(|(path, _)| path.as_str())
+    }
+
+    /// Object paths of every currently playable device — connected and
+    /// offering A2DP Source.
+    #[must_use]
+    pub fn playable_paths(&self) -> HashSet<String> {
+        self.devices
+            .iter()
+            .filter(|(_, state)| state.is_playable())
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// The full source list to hand `PluginContext::update_sources`/
+    /// `DaemonPush::update_sources`: one descriptor per playable device.
+    #[must_use]
+    pub fn sources(&self) -> Vec<SourceDescriptor> {
+        self.devices
+            .values()
+            .filter(|state| state.is_playable())
+            .map(DeviceState::descriptor)
+            .collect()
+    }
+}
+
+/// Which device paths became playable, and which stopped being playable,
+/// between `previous` and the registry's current state.
+///
+/// This is the diff that drives whether a fresh `announce_node_match` /
+/// `request_activation` is due (newly playable) versus nothing further to do
+/// (already accounted for) — computed without touching a bus, so the
+/// bookkeeping can be tested on its own.
+#[must_use]
+pub fn diff_playable(
+    previous: &HashSet<String>,
+    registry: &DeviceRegistry,
+) -> (Vec<String>, Vec<String>) {
+    let now = registry.playable_paths();
+    let newly = now.difference(previous).cloned().collect();
+    let gone = previous.difference(&now).cloned().collect();
+    (newly, gone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(v: impl Into<zbus::zvariant::Value<'static>>) -> OwnedValue {
+        OwnedValue::try_from(v.into()).unwrap()
+    }
+
+    fn device_props() -> PropMap {
+        let mut map = PropMap::new();
+        map.insert("Address".into(), value("AA:BB:CC:DD:EE:FF"));
+        map.insert("Alias".into(), value("Bernhard's Phone"));
+        map.insert("Connected".into(), value(true));
+        map.insert(
+            "UUIDs".into(),
+            value(vec![
+                A2DP_SOURCE_UUID.to_owned(),
+                "0000110b-0000-1000-8000-00805f9b34fb".to_owned(),
+            ]),
+        );
+        map
+    }
+
+    // --- address -> source id ---
+
+    #[test]
+    fn address_becomes_a_dbus_safe_source_id() {
+        assert_eq!(
+            source_id_for_address("AA:BB:CC:DD:EE:FF").as_str(),
+            "bt_AA_BB_CC_DD_EE_FF"
+        );
+    }
+
+    #[test]
+    fn lowercase_address_round_trips_case_as_is() {
+        let id = source_id_for_address("aa:bb:cc:dd:ee:ff");
+        assert_eq!(id.as_str(), "bt_aa_bb_cc_dd_ee_ff");
+    }
+
+    #[test]
+    fn malformed_address_still_yields_a_valid_dbus_name_element() {
+        // Nothing guarantees BlueZ hands back a clean colon-separated
+        // address; a source id that fails `PluginId`-style validation would
+        // never register. Every character outside ASCII alphanumerics and
+        // underscore is dropped rather than trusted through.
+        let id = source_id_for_address("AA:BB:ZZ garbage!!");
+        assert!(
+            id.as_str()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        );
+        assert!(id.as_str().starts_with("bt_"));
+    }
+
+    // --- BlueZ Track a{sv} -> TrackMetadata ---
+
+    #[test]
+    fn full_track_is_decoded() {
+        let mut track = PropMap::new();
+        track.insert("Title".into(), value("Suzanne"));
+        track.insert("Artist".into(), value("Leonard Cohen"));
+        track.insert("Album".into(), value("Songs of Leonard Cohen"));
+        track.insert("Genre".into(), value("Folk"));
+        track.insert("TrackNumber".into(), value(1u32));
+        track.insert("Duration".into(), value(218_500u32));
+
+        let meta = track_from_bluez(&track);
+        assert_eq!(meta.title.as_deref(), Some("Suzanne"));
+        assert_eq!(meta.artist.as_deref(), Some("Leonard Cohen"));
+        assert_eq!(meta.album.as_deref(), Some("Songs of Leonard Cohen"));
+        assert_eq!(meta.genre.as_deref(), Some("Folk"));
+        assert_eq!(meta.track_number, Some(1));
+        assert_eq!(meta.duration, Some(Duration::from_millis(218_500)));
+    }
+
+    #[test]
+    fn empty_track_map_decodes_to_default_metadata() {
+        assert_eq!(track_from_bluez(&PropMap::new()), TrackMetadata::default());
+    }
+
+    #[test]
+    fn duration_in_milliseconds_becomes_a_std_duration() {
+        let mut track = PropMap::new();
+        track.insert("Duration".into(), value(60_000u32));
+        assert_eq!(
+            track_from_bluez(&track).duration,
+            Some(Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn zero_duration_is_treated_as_live() {
+        // BlueZ reports 0 when the player does not know the track length —
+        // an AVRCP analogue of an unbounded radio stream.
+        let mut track = PropMap::new();
+        track.insert("Duration".into(), value(0u32));
+        let meta = track_from_bluez(&track);
+        assert_eq!(meta.duration, None);
+        assert!(meta.is_live());
+    }
+
+    #[test]
+    fn wrongly_typed_field_is_ignored_not_fatal() {
+        let mut track = PropMap::new();
+        track.insert("Title".into(), value(42u32));
+        track.insert("Artist".into(), value("Leonard Cohen"));
+
+        let meta = track_from_bluez(&track);
+        assert_eq!(
+            meta.title, None,
+            "a mistyped title must not kill the rest of the message"
+        );
+        assert_eq!(meta.artist.as_deref(), Some("Leonard Cohen"));
+    }
+
+    // --- AVRCP status -> PlaybackStatus ---
+
+    #[test]
+    fn avrcp_status_strings_map_to_playback_status() {
+        assert_eq!(status_from_avrcp("playing"), PlaybackStatus::Playing);
+        assert_eq!(status_from_avrcp("paused"), PlaybackStatus::Paused);
+        assert_eq!(status_from_avrcp("stopped"), PlaybackStatus::Stopped);
+    }
+
+    #[test]
+    fn unknown_avrcp_status_fails_safe_to_stopped() {
+        assert_eq!(status_from_avrcp("levitating"), PlaybackStatus::Stopped);
+    }
+
+    // --- device state -> descriptor ---
+
+    #[test]
+    fn playable_device_descriptor_has_the_expected_capability_bits() {
+        let state = DeviceState::from_properties(&device_props());
+        assert!(state.is_playable());
+
+        let descriptor = state.descriptor();
+        let caps = descriptor.capabilities();
+        assert!(caps.contains(SourceCapabilities::PLAY));
+        assert!(caps.contains(SourceCapabilities::PAUSE));
+        assert!(caps.contains(SourceCapabilities::NEXT));
+        assert!(caps.contains(SourceCapabilities::PREVIOUS));
+        assert!(caps.is_remote_driven());
+        assert!(
+            !caps.owns_volume(),
+            "MVP leaves volume to the graph, not AVRCP absolute volume"
+        );
+        assert_eq!(descriptor.default_mix(), MixMode::Exclusive);
+        assert_eq!(descriptor.display_name, "Bernhard's Phone");
+    }
+
+    #[test]
+    fn descriptor_declares_remote_clocked() {
+        // This is the field the whole plugin exists to get right: a phone's
+        // crystal drifts against the DAC. Declaring anything other than
+        // `RemoteClocked` here produces audio that plays correctly for
+        // minutes and then glitches once the drift accumulates — see
+        // `ClockClass::RemoteClocked`'s own docs.
+        let state = DeviceState::from_properties(&device_props());
+        let format = StreamFormat::try_from(state.descriptor().format).unwrap();
+        assert_eq!(format.clock, ClockClass::RemoteClocked);
+    }
+
+    #[test]
+    fn a_sink_only_device_is_not_playable() {
+        let mut props = device_props();
+        props.insert(
+            "UUIDs".into(),
+            value(vec!["0000110b-0000-1000-8000-00805f9b34fb".to_owned()]),
+        );
+        let state = DeviceState::from_properties(&props);
+        assert!(
+            !state.is_playable(),
+            "A2DP Sink UUID alone must not make this device a source"
+        );
+    }
+
+    #[test]
+    fn a_disconnected_a2dp_source_is_not_playable() {
+        let mut props = device_props();
+        props.insert("Connected".into(), value(false));
+        let state = DeviceState::from_properties(&props);
+        assert!(!state.is_playable());
+    }
+
+    #[test]
+    fn display_name_falls_back_through_alias_name_address() {
+        let mut props = device_props();
+        props.remove("Alias");
+        let mut state = DeviceState::from_properties(&props);
+        assert_eq!(state.display_name(), "AA:BB:CC:DD:EE:FF");
+
+        state.name = Some("Phone".into());
+        assert_eq!(state.display_name(), "Phone");
+
+        state.alias = Some("Kitchen Phone".into());
+        assert_eq!(state.display_name(), "Kitchen Phone");
+    }
+
+    #[test]
+    fn a_partial_properties_changed_delta_does_not_clobber_the_rest() {
+        let mut state = DeviceState::from_properties(&device_props());
+        let mut delta = PropMap::new();
+        delta.insert("Connected".into(), value(false));
+        state.apply(&delta);
+
+        assert!(!state.connected);
+        assert_eq!(
+            state.address, "AA:BB:CC:DD:EE:FF",
+            "an unrelated field must survive a partial update"
+        );
+        assert_eq!(state.alias.as_deref(), Some("Bernhard's Phone"));
+    }
+
+    // --- connected/disconnected set diff ---
+
+    #[test]
+    fn newly_connected_device_appears_in_the_playable_diff() {
+        let mut registry = DeviceRegistry::default();
+        let previous = registry.playable_paths();
+        registry.upsert_device(
+            "/org/bluez/hci0/dev_AA",
+            DeviceState::from_properties(&device_props()),
+        );
+
+        let (newly, gone) = diff_playable(&previous, &registry);
+        assert_eq!(newly, vec!["/org/bluez/hci0/dev_AA".to_owned()]);
+        assert!(gone.is_empty());
+    }
+
+    #[test]
+    fn disconnecting_moves_a_device_from_newly_to_gone() {
+        let mut registry = DeviceRegistry::default();
+        registry.upsert_device(
+            "/org/bluez/hci0/dev_AA",
+            DeviceState::from_properties(&device_props()),
+        );
+        let previous = registry.playable_paths();
+
+        registry.apply_device_properties("/org/bluez/hci0/dev_AA", &{
+            let mut delta = PropMap::new();
+            delta.insert("Connected".into(), value(false));
+            delta
+        });
+
+        let (newly, gone) = diff_playable(&previous, &registry);
+        assert!(newly.is_empty());
+        assert_eq!(gone, vec!["/org/bluez/hci0/dev_AA".to_owned()]);
+    }
+
+    #[test]
+    fn removing_a_device_drops_its_nested_player() {
+        let mut registry = DeviceRegistry::default();
+        let device_path = "/org/bluez/hci0/dev_AA";
+        registry.upsert_device(device_path, DeviceState::from_properties(&device_props()));
+        registry.upsert_player(format!("{device_path}/player0"));
+
+        registry.remove_device(device_path);
+
+        assert!(registry.device(device_path).is_none());
+        assert!(registry.player_paths().is_empty());
+    }
+
+    #[test]
+    fn player_arriving_before_the_device_is_still_associated() {
+        let mut registry = DeviceRegistry::default();
+        let device_path = "/org/bluez/hci0/dev_AA";
+        // AVRCP negotiation can outrun our own bookkeeping of the device.
+        registry.upsert_player(format!("{device_path}/player0"));
+        registry.upsert_device(device_path, DeviceState::from_properties(&device_props()));
+
+        assert_eq!(
+            registry.player_for_device(device_path),
+            Some(format!("{device_path}/player0").as_str())
+        );
+        let (found_path, _) = registry
+            .device_for_player(&format!("{device_path}/player0"))
+            .unwrap();
+        assert_eq!(found_path, device_path);
+    }
+
+    #[test]
+    fn player_arriving_after_the_device_is_also_associated() {
+        let mut registry = DeviceRegistry::default();
+        let device_path = "/org/bluez/hci0/dev_AA";
+        registry.upsert_device(device_path, DeviceState::from_properties(&device_props()));
+        registry.upsert_player(format!("{device_path}/player0"));
+
+        assert_eq!(
+            registry.player_for_device(device_path),
+            Some(format!("{device_path}/player0").as_str())
+        );
+    }
+
+    #[test]
+    fn source_lookup_by_id_finds_the_owning_device_path() {
+        let mut registry = DeviceRegistry::default();
+        let device_path = "/org/bluez/hci0/dev_AA";
+        let state = DeviceState::from_properties(&device_props());
+        let source_id = state.source_id();
+        registry.upsert_device(device_path, state);
+
+        assert_eq!(
+            registry.device_path_for_source(&source_id),
+            Some(device_path)
+        );
+        assert_eq!(
+            registry.device_path_for_source(&SourceId::new("bt_does_not_exist")),
+            None
+        );
+    }
+
+    #[test]
+    fn sources_only_lists_playable_devices() {
+        let mut registry = DeviceRegistry::default();
+        registry.upsert_device(
+            "/dev/playable",
+            DeviceState::from_properties(&device_props()),
+        );
+
+        let mut unplayable_props = device_props();
+        unplayable_props.insert("Connected".into(), value(false));
+        registry.upsert_device(
+            "/dev/unplayable",
+            DeviceState::from_properties(&unplayable_props),
+        );
+
+        assert_eq!(registry.sources().len(), 1);
+    }
+}

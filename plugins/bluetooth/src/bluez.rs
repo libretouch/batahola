@@ -1,0 +1,26 @@
+//! Typed client proxy for `org.bluez.MediaPlayer1`.
+//!
+//! Everything else this plugin reads from BlueZ (`Device1`'s `Address`,
+//! `Alias`, `Connected`, ...; `MediaPlayer1`'s `Status` and `Track`) arrives
+//! as property maps via `org.freedesktop.DBus.ObjectManager` and
+//! `org.freedesktop.DBus.Properties`, both already provided by `zbus::fdo` —
+//! see [`crate::handler`]. `MediaPlayer1` is the one interface we actually
+//! *call methods on* (`Play`, `Pause`, `Next`, `Previous`), which is what a
+//! generic property proxy cannot do, so it gets its own `#[zbus::proxy]`
+//! trait. No BlueZ crate is used anywhere in this plugin.
+//!
+//! There is no `default_path`: a player's path is per-device
+//! (`/org/bluez/hci0/dev_AA_.../player0`), discovered at runtime, so every
+//! caller builds the proxy explicitly with `MediaPlayer1Proxy::builder`.
+
+#[zbus::proxy(interface = "org.bluez.MediaPlayer1", default_service = "org.bluez")]
+pub trait MediaPlayer1 {
+    fn play(&self) -> zbus::Result<()>;
+    fn pause(&self) -> zbus::Result<()>;
+    fn next(&self) -> zbus::Result<()>;
+    fn previous(&self) -> zbus::Result<()>;
+
+    /// Position within the current track, in milliseconds.
+    #[zbus(property)]
+    fn position(&self) -> zbus::Result<u32>;
+}

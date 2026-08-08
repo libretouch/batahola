@@ -1,0 +1,514 @@
+//! [`SourceHandler`] implementation and the BlueZ watch task.
+//!
+//! This is the thin, unavoidably-untestable layer over [`crate::model`]: it
+//! turns real `org.freedesktop.DBus.ObjectManager` and
+//! `org.freedesktop.DBus.Properties` traffic into the pure types `model`
+//! already knows how to fold into a [`DeviceRegistry`], and turns registry
+//! changes into calls on [`DaemonPush`] and [`MediaPlayer1Proxy`]. Nothing
+//! here has its own logic worth unit-testing in isolation; the decisions
+//! (capability bits, clock class, status mapping, the playable-set diff) all
+//! live in `model` where they can be exercised without a bus.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use batahola_core::{ActivationCause, Error as CoreError, Result as CoreResult, SourceId};
+use batahola_ipc::SourceDescriptor;
+use batahola_plugin::SourceHandler;
+use futures_util::StreamExt;
+use tokio::sync::{Mutex, mpsc};
+use zbus::Connection;
+
+use crate::{
+    bluez::MediaPlayer1Proxy,
+    model::{
+        DeviceRegistry, DeviceState, PropMap, diff_playable, status_from_avrcp, track_from_bluez,
+    },
+    push::DaemonPush,
+    settings::Settings,
+};
+
+const DEVICE_INTERFACE: &str = "org.bluez.Device1";
+const PLAYER_INTERFACE: &str = "org.bluez.MediaPlayer1";
+const BLUEZ_SERVICE: &str = "org.bluez";
+
+fn unsupported(source: &SourceId, capability: &'static str) -> CoreError {
+    CoreError::Unsupported {
+        source_id: source.clone(),
+        capability,
+    }
+}
+
+/// Watches BlueZ, keeps a [`DeviceRegistry`] up to date, and answers the
+/// daemon's `Source1` calls against it.
+///
+/// Cheap to clone: the registry is shared, the connections are shared handles,
+/// and settings are small. This is deliberate — the watch task and the
+/// [`SourceHandler`] impl need independent ownership of the same state (see
+/// [`crate::push`] for why they cannot simply share one [`PluginContext`]).
+///
+/// [`PluginContext`]: batahola_plugin::PluginContext
+#[derive(Debug, Clone)]
+pub struct BluetoothHandler {
+    system_bus: Connection,
+    push: DaemonPush,
+    settings: Settings,
+    registry: Arc<Mutex<DeviceRegistry>>,
+}
+
+impl BluetoothHandler {
+    #[must_use]
+    pub fn new(system_bus: Connection, push: DaemonPush, settings: Settings) -> Self {
+        Self {
+            system_bus,
+            push,
+            settings,
+            registry: Arc::new(Mutex::new(DeviceRegistry::default())),
+        }
+    }
+
+    async fn device_for_source(&self, source: &SourceId) -> Option<DeviceState> {
+        let registry = self.registry.lock().await;
+        let path = registry.device_path_for_source(source)?;
+        registry.device(path).cloned()
+    }
+
+    async fn player_path_for_source(&self, source: &SourceId) -> Option<String> {
+        let registry = self.registry.lock().await;
+        let path = registry.device_path_for_source(source)?;
+        registry.player_for_device(path).map(str::to_owned)
+    }
+
+    async fn player_proxy(&self, path: &str) -> zbus::Result<MediaPlayer1Proxy<'static>> {
+        MediaPlayer1Proxy::builder(&self.system_bus)
+            .destination(BLUEZ_SERVICE)?
+            .path(path.to_owned())?
+            .build()
+            .await
+    }
+
+    /// Push the current source list, and announce/request-activate anything
+    /// newly playable since `previously_playable`.
+    async fn reconcile(&self, previously_playable: &mut HashSet<String>) {
+        let registry = self.registry.lock().await.clone();
+
+        if let Err(err) = self.push.update_sources(&registry.sources()).await {
+            tracing::warn!(%err, "update_sources failed");
+        }
+
+        let (newly, gone) = diff_playable(previously_playable, &registry);
+        for path in &gone {
+            tracing::info!(%path, "bluetooth device no longer playable");
+        }
+        for path in &newly {
+            let Some(device) = registry.device(path) else {
+                continue;
+            };
+            let source_id = device.source_id();
+            tracing::info!(%source_id, address = %device.address, "bluetooth device playable");
+
+            if let Err(err) = self
+                .push
+                .announce_node_match(
+                    &source_id,
+                    &[(
+                        self.settings.node_match_key.as_str(),
+                        device.address.as_str(),
+                    )],
+                )
+                .await
+            {
+                tracing::warn!(%err, %source_id, "announce_node_match failed");
+            }
+
+            if self.settings.auto_activate {
+                match self.push.request_activation(&source_id).await {
+                    Ok(true) => tracing::info!(%source_id, "activation granted"),
+                    Ok(false) => tracing::debug!(%source_id, "activation refused"),
+                    Err(err) => tracing::warn!(%err, %source_id, "request_activation failed"),
+                }
+            }
+        }
+
+        *previously_playable = registry.playable_paths();
+    }
+
+    async fn handle_prop_change(&self, change: PropChange) {
+        match change.interface.as_str() {
+            DEVICE_INTERFACE => {
+                self.registry
+                    .lock()
+                    .await
+                    .apply_device_properties(&change.path, &change.changed);
+            }
+            PLAYER_INTERFACE => {
+                self.handle_player_change(&change.path, &change.changed)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Report AVRCP `Status`/`Track` changes for the player at `player_path`,
+    /// resolving it back to the source id of the device it is nested under.
+    async fn handle_player_change(&self, player_path: &str, changed: &PropMap) {
+        let Some(source_id) = self
+            .registry
+            .lock()
+            .await
+            .device_for_player(player_path)
+            .map(|(_, device)| device.source_id())
+        else {
+            return;
+        };
+
+        if let Some(status) = changed
+            .get("Status")
+            .and_then(|v| v.try_clone().ok())
+            .and_then(|v| String::try_from(v).ok())
+            && let Err(err) = self
+                .push
+                .report_status(&source_id, status_from_avrcp(&status))
+                .await
+        {
+            tracing::warn!(%err, %source_id, "report_status failed");
+        }
+
+        if let Some(track) = changed
+            .get("Track")
+            .and_then(|v| v.try_clone().ok())
+            .and_then(|v| PropMap::try_from(v).ok())
+            && let Err(err) = self
+                .push
+                .report_metadata(&source_id, &track_from_bluez(&track))
+                .await
+        {
+            tracing::warn!(%err, %source_id, "report_metadata failed");
+        }
+    }
+}
+
+#[async_trait]
+impl SourceHandler for BluetoothHandler {
+    async fn sources(&self) -> Vec<SourceDescriptor> {
+        self.registry.lock().await.sources()
+    }
+
+    async fn activate(&self, source: &SourceId, cause: ActivationCause) -> CoreResult<()> {
+        let device = self
+            .device_for_source(source)
+            .await
+            .ok_or_else(|| CoreError::UnknownSource(source.clone()))?;
+
+        if cause.should_request_playback() {
+            if let Some(path) = self.player_path_for_source(source).await {
+                match self.player_proxy(&path).await {
+                    Ok(proxy) => {
+                        if let Err(err) = proxy.play().await {
+                            tracing::warn!(%err, %source, "AVRCP play failed");
+                        }
+                    }
+                    Err(err) => tracing::warn!(%err, %source, "cannot reach AVRCP player"),
+                }
+            } else {
+                tracing::debug!(%source, "no AVRCP player yet; nothing to press play on");
+            }
+        }
+        // `PluginInitiated` means the phone is already producing audio;
+        // sending it Play here would be redundant and, on some phones,
+        // restarts the current track from the beginning.
+
+        if let Err(err) = self
+            .push
+            .announce_node_match(
+                source,
+                &[(
+                    self.settings.node_match_key.as_str(),
+                    device.address.as_str(),
+                )],
+            )
+            .await
+        {
+            tracing::warn!(%err, %source, "announce_node_match failed");
+        }
+
+        Ok(())
+    }
+
+    async fn deactivate(&self, source: &SourceId) -> CoreResult<()> {
+        if let Some(path) = self.player_path_for_source(source).await {
+            match self.player_proxy(&path).await {
+                Ok(proxy) => {
+                    if let Err(err) = proxy.pause().await {
+                        tracing::warn!(%err, %source, "AVRCP pause failed");
+                    }
+                }
+                Err(err) => tracing::warn!(%err, %source, "cannot reach AVRCP player"),
+            }
+        }
+        // The device stays connected — deactivation is not disconnection;
+        // the user did not ask to unpair or drop the link.
+        Ok(())
+    }
+
+    async fn play(&self, source: &SourceId) -> CoreResult<()> {
+        let path = self
+            .player_path_for_source(source)
+            .await
+            .ok_or_else(|| unsupported(source, "play"))?;
+        let proxy = self
+            .player_proxy(&path)
+            .await
+            .map_err(|_| unsupported(source, "play"))?;
+        proxy.play().await.map_err(|_| unsupported(source, "play"))
+    }
+
+    async fn pause(&self, source: &SourceId) -> CoreResult<()> {
+        let path = self
+            .player_path_for_source(source)
+            .await
+            .ok_or_else(|| unsupported(source, "pause"))?;
+        let proxy = self
+            .player_proxy(&path)
+            .await
+            .map_err(|_| unsupported(source, "pause"))?;
+        proxy
+            .pause()
+            .await
+            .map_err(|_| unsupported(source, "pause"))
+    }
+
+    async fn next(&self, source: &SourceId) -> CoreResult<()> {
+        let path = self
+            .player_path_for_source(source)
+            .await
+            .ok_or_else(|| unsupported(source, "next"))?;
+        let proxy = self
+            .player_proxy(&path)
+            .await
+            .map_err(|_| unsupported(source, "next"))?;
+        proxy.next().await.map_err(|_| unsupported(source, "next"))
+    }
+
+    async fn previous(&self, source: &SourceId) -> CoreResult<()> {
+        let path = self
+            .player_path_for_source(source)
+            .await
+            .ok_or_else(|| unsupported(source, "previous"))?;
+        let proxy = self
+            .player_proxy(&path)
+            .await
+            .map_err(|_| unsupported(source, "previous"))?;
+        proxy
+            .previous()
+            .await
+            .map_err(|_| unsupported(source, "previous"))
+    }
+
+    async fn position(&self, source: &SourceId) -> CoreResult<Duration> {
+        let Some(path) = self.player_path_for_source(source).await else {
+            return Ok(Duration::ZERO);
+        };
+        let Ok(proxy) = self.player_proxy(&path).await else {
+            return Ok(Duration::ZERO);
+        };
+        let ms = proxy.position().await.unwrap_or(0);
+        Ok(Duration::from_millis(u64::from(ms)))
+    }
+}
+
+/// One `PropertiesChanged` delta, forwarded from a per-object watcher task to
+/// the central watch loop that owns the registry.
+struct PropChange {
+    path: String,
+    interface: String,
+    changed: PropMap,
+}
+
+fn to_owned_props(props: &HashMap<&str, zbus::zvariant::Value<'_>>) -> PropMap {
+    props
+        .iter()
+        .filter_map(|(key, value)| {
+            let owned = zbus::zvariant::OwnedValue::try_from(value.try_clone().ok()?).ok()?;
+            Some(((*key).to_owned(), owned))
+        })
+        .collect()
+}
+
+/// Subscribe to `PropertiesChanged` on one object path, forwarding every
+/// delta to `tx`. Runs until the underlying stream ends or `tx`'s receiver is
+/// dropped (plugin shutdown); a subscription failure is logged, not fatal to
+/// the rest of the plugin.
+fn spawn_property_watcher(
+    connection: &Connection,
+    path: String,
+    tx: mpsc::UnboundedSender<PropChange>,
+) {
+    let connection = connection.clone();
+    tokio::spawn(async move {
+        if let Err(err) = run_property_watcher(&connection, &path, &tx).await {
+            tracing::warn!(%err, %path, "property watcher ended");
+        }
+    });
+}
+
+async fn run_property_watcher(
+    connection: &Connection,
+    path: &str,
+    tx: &mpsc::UnboundedSender<PropChange>,
+) -> zbus::Result<()> {
+    let proxy = zbus::fdo::PropertiesProxy::builder(connection)
+        .destination(BLUEZ_SERVICE)?
+        .path(path.to_owned())?
+        .build()
+        .await?;
+    let mut stream = proxy.receive_properties_changed().await?;
+
+    while let Some(signal) = stream.next().await {
+        let Ok(args) = signal.args() else { continue };
+        let interface = args.interface_name().as_str().to_owned();
+        let changed = to_owned_props(args.changed_properties());
+        if tx
+            .send(PropChange {
+                path: path.to_owned(),
+                interface,
+                changed,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Run until the BlueZ connection is lost. `batahola_plugin::run` (driven
+/// separately, see `main`) keeps the process alive regardless — this task
+/// losing its connection means no more device updates, not process exit.
+pub async fn watch(handler: BluetoothHandler) {
+    if let Err(err) = watch_inner(&handler).await {
+        tracing::error!(%err, "bluetooth watch task ended");
+    }
+}
+
+async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
+    let om = zbus::fdo::ObjectManagerProxy::builder(&handler.system_bus)
+        .destination(BLUEZ_SERVICE)?
+        .path("/")?
+        .build()
+        .await?;
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<PropChange>();
+    let mut spawned: HashSet<String> = HashSet::new();
+
+    // Initial sweep. Devices first, so the player pass below can resolve
+    // each player back to its owning device regardless of the order
+    // `GetManagedObjects` happens to enumerate them in.
+    let objects = om.get_managed_objects().await?;
+    for (path, interfaces) in &objects {
+        let path = path.to_string();
+        for (interface, props) in interfaces {
+            if interface.as_str() == DEVICE_INTERFACE {
+                handler
+                    .registry
+                    .lock()
+                    .await
+                    .upsert_device(path.clone(), DeviceState::from_properties(props));
+            }
+        }
+    }
+
+    let mut previously_playable = HashSet::new();
+    handler.reconcile(&mut previously_playable).await;
+
+    for (path, interfaces) in &objects {
+        let path = path.to_string();
+        for (interface, props) in interfaces {
+            if interface.as_str() == PLAYER_INTERFACE {
+                handler.registry.lock().await.upsert_player(path.clone());
+                // Push whatever Status/Track BlueZ already had at startup —
+                // a phone that was already playing before this plugin
+                // launched should not have to change state again before its
+                // metadata shows up.
+                handler.handle_player_change(&path, props).await;
+            }
+        }
+    }
+
+    for path in handler.registry.lock().await.device_paths() {
+        if spawned.insert(path.clone()) {
+            spawn_property_watcher(&handler.system_bus, path, tx.clone());
+        }
+    }
+    for path in handler.registry.lock().await.player_paths() {
+        if spawned.insert(path.clone()) {
+            spawn_property_watcher(&handler.system_bus, path, tx.clone());
+        }
+    }
+
+    let mut added = om.receive_interfaces_added().await?;
+    let mut removed = om.receive_interfaces_removed().await?;
+
+    loop {
+        tokio::select! {
+            signal = added.next() => {
+                let Some(signal) = signal else { break };
+                let args = signal.args()?;
+                let path = args.object_path().to_string();
+
+                for (interface, props) in args.interfaces_and_properties() {
+                    let owned = to_owned_props(props);
+                    match interface.as_str() {
+                        DEVICE_INTERFACE => {
+                            handler.registry.lock().await.apply_device_properties(&path, &owned);
+                        }
+                        PLAYER_INTERFACE => {
+                            handler.registry.lock().await.upsert_player(path.clone());
+                            handler.handle_player_change(&path, &owned).await;
+                        }
+                        _ => {}
+                    }
+                }
+                if spawned.insert(path.clone()) {
+                    spawn_property_watcher(&handler.system_bus, path, tx.clone());
+                }
+                handler.reconcile(&mut previously_playable).await;
+            }
+            signal = removed.next() => {
+                let Some(signal) = signal else { break };
+                let args = signal.args()?;
+                let path = args.object_path().to_string();
+
+                let mut is_device = false;
+                let mut is_player = false;
+                for interface in args.interfaces().iter() {
+                    match interface.as_str() {
+                        DEVICE_INTERFACE => is_device = true,
+                        PLAYER_INTERFACE => is_player = true,
+                        _ => {}
+                    }
+                }
+                // A gone-for-good device also drops any player nested under
+                // it, even if BlueZ never sends a separate removal for that
+                // nested path — `remove_device` already accounts for that.
+                if is_device {
+                    handler.registry.lock().await.remove_device(&path);
+                } else if is_player {
+                    handler.registry.lock().await.remove_player(&path);
+                }
+                handler.reconcile(&mut previously_playable).await;
+            }
+            change = rx.recv() => {
+                let Some(change) = change else { continue };
+                handler.handle_prop_change(change).await;
+                handler.reconcile(&mut previously_playable).await;
+            }
+        }
+    }
+
+    Ok(())
+}
