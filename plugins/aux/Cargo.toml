@@ -1,0 +1,41 @@
+[package]
+name = "batahola-plugin-aux"
+description = "Aux/line-in source plugin for Batahola"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "batahola-plugin-aux"
+path = "src/main.rs"
+
+[features]
+default = []
+# Level-based activation. Needs a PipeWire capture stream for metering.
+signal-gate = ["dep:pipewire"]
+
+[dependencies]
+batahola-core = { workspace = true }
+batahola-ipc = { workspace = true }
+batahola-plugin = { workspace = true }
+zbus = { workspace = true }
+# Only for peak metering on the capture node; the aux audio itself is linked
+# by the daemon and never passes through this process. `v0_3_44` is enabled
+# here (on top of the workspace's shared `pipewire = "0.10"`) because it
+# gates `keys::TARGET_OBJECT`, which is how the metering stream is pointed at
+# the same node the daemon linked, by name.
+pipewire = { workspace = true, optional = true, features = ["v0_3_44"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+async-trait = { workspace = true }
+serde = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }
+
+[lints]
+workspace = true
