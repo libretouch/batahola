@@ -1,0 +1,121 @@
+# Batahola daemon configuration.
+#
+# Install to /etc/batahola/config.toml, or point the daemon at it with
+# --config / $BATAHOLA_CONFIG. Every key is optional; the daemon starts with
+# defaults if the file is absent. It will *not* start if the file is present
+# and malformed — a typo must not silently leave the sink at the wrong rate.
+
+[sink]
+# Hardware sample rate. Everything is converted to this.
+#
+# The reference board runs at 46800 Hz, which is a convenient number to land
+# on: 48000 -> 46800 reduces to 39/40, and 44100 -> 46800 to 52/49, so both
+# common source rates use a small fixed polyphase bank. Any rate in
+# 8000..=768000 works; nothing is special-cased.
+rate_hz = 46800
+
+# ALSA device to bind the sink to. Empty means the system default, which is
+# right on a workstation and wrong on hardware.
+device = ""
+
+# Refuse to renegotiate the sink rate. Leave this on when the codec runs at a
+# single rate: without it, the graph will happily follow a 44.1 kHz stream and
+# try to reconfigure the sink to a rate the hardware cannot produce.
+force_rate = true
+
+# Sink buffer depth in frames. 1024 @ 46800 Hz is ~21.9 ms. Raise it if a
+# loaded SoC produces underruns; lower it if aux-in latency breaks lip-sync
+# with a TV.
+quantum_frames = 1024
+
+# Whether the aux-in ADC derives from the same master clock as the DAC.
+#
+# This is a hardware fact and cannot be probed reliably, so it is declared.
+# Set correctly, aux-in bypasses conversion entirely. Set to `true` when it is
+# actually false, aux-in drifts and drops out every few minutes; set to
+# `false` when it is actually true, you pay needless resampling and latency.
+aux_shares_mclk = true
+
+
+[routing]
+# How the daemon decides who holds the audio path.
+#
+#   last-wins  (default) whoever activates most recently takes the path, and
+#              the previous exclusive source is stopped. Starting a cast from
+#              your phone means you want the cast; connecting over Bluetooth
+#              means you want Bluetooth. Nobody expects to be told their
+#              speaker is busy.
+#   priority   rank sources and refuse claims that would interrupt something
+#              more important. For a shop playing a fixed stream that a
+#              customer's phone must not hijack.
+policy = "last-wins"
+
+# The rest of this section applies only when policy = "priority".
+
+# Priority for any plugin that does not set one of its own.
+default_priority = 50
+
+# Added to the current source's priority when a *human* chose it, rather than
+# a plugin claiming it. The dial for how rude auto-connecting devices may be:
+#
+#   0     devices preempt purely on priority
+#   100   (default) a deliberate choice resists anything not clearly above it
+#   99999 a human selection is absolute; devices claim only a free path
+user_choice_bonus = 100
+
+# Set false to stop plugins taking the path from an active source entirely.
+# Explicit activation from a control surface is never refused regardless.
+allow_preemption = true
+
+# Every change of source is a gain ramp rather than a cut, because cutting
+# clicks, and on a speaker that sounds like a fault.
+[routing.crossfade]
+duration_ms = 500
+
+# equal-power (default) holds total power constant, which is what keeps
+# perceived loudness steady between two *different* sources. linear is correct
+# only for correlated material — the same signal on both sides — and dips
+# about 3 dB in the middle otherwise.
+curve = "equal-power"
+
+# Priority by source id, overriding the owning plugin's value. Lets one badly
+# behaved device be demoted without demoting its whole plugin.
+[routing.source_priority]
+# bt_kitchen_phone = 5
+
+
+# --- Per-plugin overrides -----------------------------------------------
+#
+# Keyed by plugin id. Every field is optional. Plugin ids the daemon has never
+# heard of are perfectly valid here — that is how third-party plugins are
+# configured without any code change.
+
+[plugins.bluetooth]
+# priority = 100
+
+[plugins.cast]
+# priority = 90
+
+[plugins.aux]
+# priority = 10
+
+# A "parallel" plugin is always mixed with whatever else is playing: it never
+# stops another source and is never stopped by one. For chimes, announcements,
+# and text-to-speech — things that are not "the music".
+[plugins.chime]
+mix = "parallel"
+# A chime wants a short fade, or none at all.
+crossfade_ms = 50
+
+
+# --- Drop-ins ------------------------------------------------------------
+#
+# Fragments in /etc/batahola/config.d/*.toml are deep-merged over this file in
+# filename order, so a plugin package can ship its own settings without
+# editing a file it does not own. A fragment may set a single key without
+# restating its section.
+#
+# A plugin's *own* settings (stream URLs, capture devices, detection
+# thresholds) do not belong here at all: they live in
+# /etc/batahola/plugins.d/<plugin-id>.toml and are parsed by the plugin, not
+# by the daemon.

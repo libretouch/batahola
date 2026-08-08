@@ -1,0 +1,17 @@
+# Settings for the Bluetooth A2DP plugin.
+# Installs to /etc/batahola/plugins.d/bluetooth.toml.
+#
+# The daemon never parses this file — the plugin reads it via
+# `PluginConfig::load_settings`. A missing file yields working defaults.
+
+# PipeWire property the daemon uses to find the A2DP capture node for a
+# connected device. `api.bluez5.address` is PipeWire's documented property.
+# If it is absent on the installed PipeWire version, run the daemon with
+# `--log debug` to inspect node properties, then use `node.name` instead.
+# For example:
+# node_match_key = "node.name"
+node_match_key = "api.bluez5.address"
+
+# Claim the audio path as soon as a device connects. Set false when Bluetooth
+# should be selected explicitly from a control surface instead.
+auto_activate = true

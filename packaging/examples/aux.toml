@@ -1,0 +1,57 @@
+# Settings for the aux-in plugin.
+# Installs to /etc/batahola/plugins.d/aux.toml.
+#
+# The daemon never parses this file — the plugin reads it via
+# `PluginConfig::load_settings`. A missing file yields working defaults.
+
+display_name = "Aux In"
+
+# The rate this line-in stream presents to the graph. Defaults to the
+# reference board's 46800 Hz.
+rate_hz = 46800
+
+# Whether the capture ADC derives its clock from the same master clock as the
+# DAC. A hardware fact that cannot be probed, so it must be declared.
+#
+# With `true` at the sink rate the daemon bypasses conversion entirely, which
+# is the whole reason aux is cheap on this board. Declaring `false` when it is
+# actually true costs needless latency; declaring `true` when it is actually
+# false causes slow drift and dropouts every few minutes, because the adaptive
+# resampler a real clock mismatch needs never gets applied.
+aux_shares_mclk = true
+
+# How the daemon finds the capture node in the PipeWire graph.
+#
+# The plugin carries no playback audio: the ALSA capture device is already a
+# node published by the session manager, and the plugin names it by property
+# match (`Daemon1.AnnounceNodeMatch`) so the daemon can link it. Run the daemon
+# with --log debug to see every node's properties and confirm the right value
+# for this board.
+node_match_key = "node.name"
+node_match_value = "alsa_input.platform-codec.analog-stereo"
+
+# Detect that someone has started playing into the aux jack and claim the
+# audio path automatically. Requires the plugin to be built with the
+# `signal-gate` feature.
+#
+# Off by default: a source that grabs the speaker whenever a cable hums is
+# worse than one that must be selected deliberately.
+[signal_gate]
+enabled = false
+
+# Peak level above which signal is considered present.
+activate_dbfs = -50.0
+
+# Peak level below which the input is considered silent. Must be at or below
+# activate_dbfs; the gap is hysteresis, and without it the gate chatters on
+# material sitting near the threshold.
+release_dbfs = -60.0
+
+# Signal must persist this long before activating. Short: a person pressed
+# play and expects sound.
+activate_after_ms = 200
+
+# Silence must persist this long before releasing — the timeout. Long enough
+# to sit through a gap between tracks or a brief pause without handing the
+# speaker to another source.
+release_after_ms = 30000

@@ -1,0 +1,59 @@
+[Unit]
+Description=Batahola playback daemon
+Documentation=https://github.com/libretouch/batahola
+
+# The daemon owns the audio graph, so it must not start before the graph
+# exists. On an appliance PipeWire runs as a system service.
+Requires=pipewire.service
+After=pipewire.service
+
+# Plugins reach the daemon over D-Bus.
+Requires=dbus.service
+After=dbus.service network.target
+
+[Service]
+# Type=dbus means systemd considers the unit started once the bus name is
+# acquired, which is exactly the point at which plugins can register. That
+# ordering comes for free, with no sd_notify support needed in the daemon.
+Type=dbus
+BusName=org.batahola.Daemon
+
+ExecStart=/usr/bin/batahola-daemon
+ExecReload=/bin/kill -HUP $MAINPID
+
+# A speaker that stops making noise is a broken speaker. Always come back.
+Restart=always
+RestartSec=2s
+
+User=batahola
+Group=batahola
+SupplementaryGroups=audio
+
+# The daemon reads configuration and talks to PipeWire. It needs nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+
+# Audio work is deadline-sensitive: an underrun is audible. Realtime
+# scheduling is deliberately *not* restricted, and the limits below let
+# PipeWire clients take an RT priority and lock their buffers.
+RestrictRealtime=false
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+
+StateDirectory=batahola
+CacheDirectory=batahola
+ConfigurationDirectory=batahola
+
+[Install]
+WantedBy=multi-user.target

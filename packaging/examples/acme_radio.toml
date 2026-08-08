@@ -1,0 +1,10 @@
+# Example of a third-party plugin's *own* settings.
+# Installs to /etc/batahola/plugins.d/acme_radio.toml.
+#
+# The daemon never parses this file — the plugin reads it via
+# `PluginConfig::load_settings`. That is what lets a third-party plugin define
+# whatever settings it likes without Batahola knowing their schema.
+
+station_url = "https://example.invalid/stream.mp3"
+buffer_ms = 2000
+reconnect_attempts = 5

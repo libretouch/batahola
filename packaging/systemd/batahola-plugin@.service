@@ -1,0 +1,77 @@
+[Unit]
+# Template unit for every Batahola plugin, first-party or third-party.
+#
+# The instance name is the plugin id: `batahola-plugin@bluetooth.service` runs
+# the bluetooth plugin. A third-party plugin needs no new unit file and no
+# change to Batahola — it installs a binary, optionally a drop-in, and is
+# enabled with:
+#
+#     systemctl enable --now batahola-plugin@acme_radio.service
+#
+# The instance name must be a valid D-Bus name element (ASCII alphanumerics
+# and underscores, not starting with a digit), because the plugin claims
+# `org.batahola.Plugin.%i`. The daemon refuses ids that are not.
+Description=Batahola plugin: %i
+Documentation=https://github.com/libretouch/batahola
+
+# Plugins are useless without the daemon, and are stopped and restarted with
+# it. `BindsTo` rather than `Requires` so that a daemon crash takes its
+# plugins down too, instead of leaving them registered against nothing.
+BindsTo=batahola.service
+After=batahola.service
+
+# The daemon may take a moment to claim its bus name. Plugins retry
+# registration with backoff regardless, so ordering here is an optimisation
+# rather than a correctness requirement.
+Requires=dbus.service
+After=dbus.service
+
+[Service]
+Type=simple
+
+# Every plugin binary is named after its id. A plugin that needs a different
+# executable or arguments ships a drop-in overriding ExecStart:
+#   /etc/systemd/system/batahola-plugin@acme_radio.service.d/10-exec.conf
+ExecStart=/usr/libexec/batahola/batahola-plugin-%i
+
+Environment=BATAHOLA_PLUGIN_ID=%i
+
+# Read-only defaults; a plugin that needs more relaxes them in its own drop-in
+# rather than this file being widened for everyone. The Bluetooth plugin needs
+# BlueZ on the system bus, the file plugin needs the media directory, and so
+# on.
+EnvironmentFile=-/etc/batahola/plugins.d/%i.env
+
+# A plugin crash must not take the speaker down — that is why plugins are
+# separate processes in the first place.
+Restart=always
+RestartSec=2s
+
+User=batahola
+Group=batahola
+SupplementaryGroups=audio
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+
+# Plugins produce audio into the graph and are latency-sensitive too.
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+
+StateDirectory=batahola/%i
+CacheDirectory=batahola/%i
+
+[Install]
+# Enabling a plugin adds it to the daemon's wants, so `systemctl start
+# batahola` brings up everything that is enabled.
+WantedBy=batahola.service

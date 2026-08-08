@@ -1,0 +1,11 @@
+# Example drop-in from a hypothetical third-party plugin package.
+# Installs to /etc/batahola/config.d/50-acme-radio.toml.
+#
+# It touches only its own plugin's routing. The daemon has never heard of
+# `acme_radio` and needs no change to accept it: unknown plugin ids get the
+# defaults, and this file adjusts them.
+
+[plugins.acme_radio]
+# Force it into the mix rather than letting it take the path.
+mix = "exclusive"
+crossfade_ms = 500
