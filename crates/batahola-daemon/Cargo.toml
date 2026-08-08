@@ -1,0 +1,38 @@
+[package]
+name = "batahola-daemon"
+description = "The Batahola playback daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "batahola-daemon"
+path = "src/main.rs"
+
+[features]
+default = ["pipewire-backend"]
+# The development backend: real policy, no sound.
+null = ["batahola-audio/null"]
+# The production backend.
+pipewire-backend = ["batahola-audio/pipewire-backend"]
+
+[dependencies]
+batahola-core = { workspace = true }
+batahola-ipc = { workspace = true }
+batahola-audio = { workspace = true }
+zbus = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+async-trait = { workspace = true }
+futures-util = { workspace = true, features = ["std"] }
+clap = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

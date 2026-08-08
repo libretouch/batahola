@@ -1,0 +1,564 @@
+//! Bus plumbing: export `Daemon1` and `Control1`, watch plugin liveness,
+//! drive the crossfade ticker.
+//!
+//! Thin by design — the interface impls below do nothing but translate
+//! between wire types and [`DaemonState`], which is where every decision
+//! actually gets made and where the tests live. See `state.rs` for why.
+
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use batahola_audio::AudioBackend;
+use batahola_core::{ActivationCause, PlaybackStatus, PluginId, SourceId, Volume};
+use batahola_ipc::{
+    DAEMON_BUS_NAME, DAEMON_OBJECT_PATH, DEFAULT_BUS_ADDRESS_ENV, SourceDescriptor,
+    metadata::{self, MetadataMap},
+    proxy::SourceProxy,
+    wire::{ProtocolVersion, RegistrationReply},
+};
+use futures_util::StreamExt as _;
+use zbus::{Connection, connection, object_server::SignalEmitter};
+
+use crate::{
+    config::DaemonConfig,
+    fade,
+    registry::{Denial, Registry},
+    state::{DaemonState, LinkError, PluginLink, Published, RegisterError},
+};
+
+/// The production [`PluginLink`]: one `Source1` proxy per call, built fresh
+/// against the plugin's well-known bus name since a plugin may restart and
+/// change unique name underneath us.
+#[derive(Debug, Clone)]
+pub struct BusPluginLink {
+    connection: Connection,
+}
+
+impl BusPluginLink {
+    const fn new(connection: Connection) -> Self {
+        Self { connection }
+    }
+
+    async fn proxy(&self, plugin: &PluginId) -> Result<SourceProxy<'_>, LinkError> {
+        SourceProxy::new(&self.connection, plugin.bus_name())
+            .await
+            .map_err(to_link_error)
+    }
+}
+
+// Takes `zbus::Error` by value, not by reference, so it can be used directly
+// as a `map_err` function pointer at every call site below.
+#[allow(clippy::needless_pass_by_value)]
+fn to_link_error(err: zbus::Error) -> LinkError {
+    LinkError(err.to_string())
+}
+
+#[async_trait]
+impl PluginLink for BusPluginLink {
+    async fn activate(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        cause: ActivationCause,
+    ) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .activate(source.as_str(), cause.as_u8())
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn deactivate(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .deactivate(source.as_str())
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn play(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .play(source.as_str())
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn pause(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .pause(source.as_str())
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn stop(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .stop(source.as_str())
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn next(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .next(source.as_str())
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn previous(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .previous(source.as_str())
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn seek(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        position_us: u64,
+    ) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .seek(source.as_str(), position_us)
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn set_volume(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        volume: Volume,
+    ) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .set_volume(source.as_str(), f64::from(volume.get()))
+            .await
+            .map_err(to_link_error)
+    }
+}
+
+type Daemon = DaemonState<BusPluginLink>;
+
+/// Everything the two interface objects need: the state, and where to emit
+/// signals from. Cloning is cheap — both fields are handles.
+#[derive(Debug, Clone)]
+struct AppState {
+    daemon: Arc<Daemon>,
+    emitter: SignalEmitter<'static>,
+}
+
+#[derive(Debug)]
+struct DaemonService(AppState);
+
+#[derive(Debug)]
+struct ControlService(AppState);
+
+fn decode_status(code: u8) -> PlaybackStatus {
+    match code {
+        1 => PlaybackStatus::Playing,
+        2 => PlaybackStatus::Paused,
+        3 => PlaybackStatus::Buffering,
+        _ => PlaybackStatus::Stopped,
+    }
+}
+
+fn encode_status(status: PlaybackStatus) -> u8 {
+    match status {
+        PlaybackStatus::Stopped => 0,
+        PlaybackStatus::Playing => 1,
+        PlaybackStatus::Paused => 2,
+        PlaybackStatus::Buffering => 3,
+    }
+}
+
+fn register_to_fdo(err: RegisterError) -> zbus::fdo::Error {
+    let message = match err {
+        RegisterError::InvalidPluginId => "invalid plugin id",
+        RegisterError::ProtocolMismatch => "protocol major version mismatch",
+    };
+    zbus::fdo::Error::NotSupported(message.to_owned())
+}
+
+fn denial_to_fdo(denial: Denial) -> zbus::fdo::Error {
+    match denial {
+        Denial::UnknownSource => zbus::fdo::Error::UnknownObject("no such source".to_owned()),
+        // A person is never refused by policy; these exist for completeness
+        // in case that ever changes.
+        Denial::Outranked | Denial::UserChoiceProtected | Denial::PreemptionDisabled => {
+            zbus::fdo::Error::Failed(format!("{denial:?}"))
+        }
+    }
+}
+
+/// Emit `Control1.PropertiesChanged` for whatever actually changed between
+/// `before` and the state now. `Volume` and `Muted` are not diffed here: they
+/// only ever change through their own property setters, which the `zbus`
+/// interface macro already emits for on its own.
+async fn publish_changes(app: &AppState, before: Published) {
+    let after = app.daemon.snapshot().await;
+    let control = ControlService(app.clone());
+
+    if before.status != after.status
+        && let Err(err) = control.status_changed(&app.emitter).await
+    {
+        tracing::debug!(%err, "failed to emit Status change");
+    }
+    if before.active_source != after.active_source
+        && let Err(err) = control.active_source_changed(&app.emitter).await
+    {
+        tracing::debug!(%err, "failed to emit ActiveSource change");
+    }
+    if before.metadata != after.metadata
+        && let Err(err) = control.metadata_changed(&app.emitter).await
+    {
+        tracing::debug!(%err, "failed to emit Metadata change");
+    }
+}
+
+/// `Control1.SourcesChanged` carries the full list; emitted unconditionally
+/// after anything that can change it, which is cheap and always correct.
+async fn emit_sources_changed(app: &AppState) {
+    let sources = app.daemon.list_sources().await;
+    if let Err(err) = app.emitter.sources_changed(sources).await {
+        tracing::debug!(%err, "failed to emit SourcesChanged");
+    }
+}
+
+#[zbus::interface(name = "org.batahola.Daemon1")]
+impl DaemonService {
+    async fn register(
+        &self,
+        plugin_id: &str,
+        version: ProtocolVersion,
+        role: u8,
+        sources: Vec<SourceDescriptor>,
+    ) -> zbus::fdo::Result<RegistrationReply> {
+        let before = self.0.daemon.snapshot().await;
+        let reply = self
+            .0
+            .daemon
+            .register(plugin_id, version, role, sources)
+            .await
+            .map_err(register_to_fdo)?;
+        publish_changes(&self.0, before).await;
+        emit_sources_changed(&self.0).await;
+        Ok(reply)
+    }
+
+    async fn unregister(&self, plugin_id: &str) {
+        let before = self.0.daemon.snapshot().await;
+        self.0.daemon.unregister(plugin_id).await;
+        publish_changes(&self.0, before).await;
+        emit_sources_changed(&self.0).await;
+    }
+
+    async fn update_sources(&self, plugin_id: &str, sources: Vec<SourceDescriptor>) {
+        let before = self.0.daemon.snapshot().await;
+        self.0.daemon.update_sources(plugin_id, sources).await;
+        publish_changes(&self.0, before).await;
+        emit_sources_changed(&self.0).await;
+    }
+
+    async fn announce_node(&self, plugin_id: &str, source_id: &str, node_id: u32) {
+        let before = self.0.daemon.snapshot().await;
+        self.0
+            .daemon
+            .announce_node(plugin_id, source_id, node_id)
+            .await;
+        publish_changes(&self.0, before).await;
+    }
+
+    async fn announce_node_match(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        properties: HashMap<String, String>,
+    ) {
+        self.0
+            .daemon
+            .announce_node_match(plugin_id, source_id, properties.into_iter().collect())
+            .await;
+    }
+
+    async fn report_metadata(&self, plugin_id: &str, source_id: &str, metadata_map: MetadataMap) {
+        let _ = plugin_id;
+        let before = self.0.daemon.snapshot().await;
+        let changed = self
+            .0
+            .daemon
+            .report_metadata(source_id, metadata::decode(&metadata_map))
+            .await;
+        if changed {
+            publish_changes(&self.0, before).await;
+        }
+    }
+
+    async fn report_status(&self, plugin_id: &str, source_id: &str, status: u8) {
+        let _ = plugin_id;
+        let before = self.0.daemon.snapshot().await;
+        let changed = self
+            .0
+            .daemon
+            .report_status(source_id, decode_status(status))
+            .await;
+        if changed {
+            publish_changes(&self.0, before).await;
+        }
+    }
+
+    async fn request_activation(&self, plugin_id: &str, source_id: &str) -> bool {
+        let _ = plugin_id;
+        let before = self.0.daemon.snapshot().await;
+        let granted = self.0.daemon.request_activation(source_id).await;
+        publish_changes(&self.0, before).await;
+        granted
+    }
+}
+
+#[zbus::interface(name = "org.batahola.Control1")]
+impl ControlService {
+    async fn play(&self) {
+        self.0.daemon.control_play().await;
+    }
+
+    async fn pause(&self) {
+        self.0.daemon.control_pause().await;
+    }
+
+    async fn stop(&self) {
+        self.0.daemon.control_stop().await;
+    }
+
+    async fn next(&self) {
+        self.0.daemon.control_next().await;
+    }
+
+    async fn previous(&self) {
+        self.0.daemon.control_previous().await;
+    }
+
+    async fn seek(&self, position_us: u64) {
+        self.0.daemon.control_seek(position_us).await;
+    }
+
+    async fn activate_source(&self, source_id: &str) -> zbus::fdo::Result<()> {
+        let before = self.0.daemon.snapshot().await;
+        self.0
+            .daemon
+            .activate_source(source_id)
+            .await
+            .map_err(denial_to_fdo)?;
+        publish_changes(&self.0, before).await;
+        Ok(())
+    }
+
+    async fn list_sources(&self) -> Vec<SourceDescriptor> {
+        self.0.daemon.list_sources().await
+    }
+
+    #[zbus(property)]
+    async fn volume(&self) -> f64 {
+        self.0.daemon.volume().await
+    }
+
+    #[zbus(property)]
+    async fn set_volume(&self, volume: f64) {
+        self.0.daemon.set_volume(volume).await;
+    }
+
+    #[zbus(property)]
+    async fn muted(&self) -> bool {
+        self.0.daemon.muted().await
+    }
+
+    #[zbus(property)]
+    async fn set_muted(&self, muted: bool) {
+        self.0.daemon.set_muted(muted).await;
+    }
+
+    #[zbus(property)]
+    async fn status(&self) -> u8 {
+        encode_status(self.0.daemon.status().await)
+    }
+
+    #[zbus(property)]
+    async fn active_source(&self) -> String {
+        self.0
+            .daemon
+            .active_source()
+            .await
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    }
+
+    #[zbus(property)]
+    async fn metadata(&self) -> MetadataMap {
+        metadata::encode(&self.0.daemon.metadata().await)
+    }
+
+    /// Emitted whenever the set of available sources changes.
+    #[zbus(signal)]
+    async fn sources_changed(
+        signal_emitter: &SignalEmitter<'_>,
+        sources: Vec<SourceDescriptor>,
+    ) -> zbus::Result<()>;
+
+    /// Emitted on every position update while playing. Not driven by this
+    /// workstream: nothing currently polls source position, so this signal is
+    /// declared for protocol completeness but never fired. A future plugin
+    /// that reports position would emit it from here.
+    #[zbus(signal)]
+    async fn position_changed(
+        signal_emitter: &SignalEmitter<'_>,
+        position_us: u64,
+    ) -> zbus::Result<()>;
+}
+
+/// The plugin bus name prefix, from [`batahola_core::PluginId::bus_name`].
+/// Deriving the id from the name avoids needing a bus-name-to-plugin lookup
+/// in [`Registry`], which does not otherwise need to support one.
+const PLUGIN_BUS_NAME_PREFIX: &str = "org.batahola.Plugin.";
+
+fn plugin_id_from_bus_name(name: &str) -> Option<PluginId> {
+    name.strip_prefix(PLUGIN_BUS_NAME_PREFIX).map(PluginId::new)
+}
+
+/// Treat a plugin's bus name losing its owner as an unregister: a crashed
+/// plugin cannot tell the daemon it is gone, and its source must not keep
+/// holding the audio path.
+async fn watch_liveness(connection: Connection, app: AppState) {
+    let dbus = match zbus::fdo::DBusProxy::new(&connection).await {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            tracing::error!(%err, "cannot watch plugin liveness: no DBus proxy");
+            return;
+        }
+    };
+    let mut changes = match dbus.receive_name_owner_changed().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            tracing::error!(%err, "cannot subscribe to NameOwnerChanged");
+            return;
+        }
+    };
+
+    while let Some(signal) = changes.next().await {
+        let Ok(args) = signal.args() else { continue };
+        if args.new_owner.is_some() {
+            continue; // gained or renamed, not a loss
+        }
+        let Some(plugin_id) = plugin_id_from_bus_name(args.name.as_str()) else {
+            continue;
+        };
+
+        tracing::info!(plugin = %plugin_id, "plugin bus name lost owner; unregistering");
+        let before = app.daemon.snapshot().await;
+        app.daemon.unregister(plugin_id.as_str()).await;
+        publish_changes(&app, before).await;
+        emit_sources_changed(&app).await;
+    }
+}
+
+/// Advance the crossfade driver on a fixed tick, independent of every other
+/// activity on the bus.
+async fn tick_fades(app: AppState) {
+    let mut interval = tokio::time::interval(fade::TICK);
+    loop {
+        interval.tick().await;
+        app.daemon.tick_fades_at(Instant::now()).await;
+    }
+}
+
+/// How often to look for announced node matches that have found their node.
+///
+/// Slower than the fade tick on purpose: this is a device appearing in the
+/// graph, which happens on human timescales, and each poll takes two locks.
+const NODE_MATCH_POLL: Duration = Duration::from_millis(100);
+
+/// Attach sources whose node appeared after it was announced.
+///
+/// A plugin that names its node by property match — Bluetooth, aux — usually
+/// announces before the node exists, because BlueZ creates it as the device
+/// connects. Without this the source would register, be granted the audio
+/// path, and stay silent forever.
+async fn tick_node_matches(app: AppState) {
+    let mut interval = tokio::time::interval(NODE_MATCH_POLL);
+    loop {
+        interval.tick().await;
+        app.daemon.poll_node_matches().await;
+    }
+}
+
+/// Open the bus named by [`DEFAULT_BUS_ADDRESS_ENV`], or the session bus, and
+/// claim [`DAEMON_BUS_NAME`].
+async fn connect() -> anyhow::Result<Connection> {
+    let address = std::env::var(DEFAULT_BUS_ADDRESS_ENV).ok();
+    let builder = match address {
+        Some(address) => connection::Builder::address(address.as_str())?,
+        None => connection::Builder::session()?,
+    };
+    Ok(builder.name(DAEMON_BUS_NAME)?.build().await?)
+}
+
+async fn shutdown_signal() {
+    let mut terminate =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(err) => {
+                tracing::warn!(%err, "cannot listen for SIGTERM; SIGINT only");
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+/// Connect, export both interfaces, and serve until shutdown.
+pub(crate) async fn serve(
+    backend: Box<dyn AudioBackend>,
+    registry: Registry,
+    config: DaemonConfig,
+) -> anyhow::Result<()> {
+    let connection = connect().await?;
+    let link = BusPluginLink::new(connection.clone());
+    let daemon = Arc::new(DaemonState::new(
+        registry,
+        backend,
+        link,
+        config.routing.crossfade.curve,
+    ));
+    let emitter = SignalEmitter::new(&connection, DAEMON_OBJECT_PATH)?.into_owned();
+    let app = AppState { daemon, emitter };
+
+    connection
+        .object_server()
+        .at(DAEMON_OBJECT_PATH, DaemonService(app.clone()))
+        .await?;
+    connection
+        .object_server()
+        .at(DAEMON_OBJECT_PATH, ControlService(app.clone()))
+        .await?;
+
+    tokio::spawn(watch_liveness(connection.clone(), app.clone()));
+    tokio::spawn(tick_fades(app.clone()));
+    tokio::spawn(tick_node_matches(app.clone()));
+
+    tracing::info!(bus = DAEMON_BUS_NAME, "daemon ready");
+    shutdown_signal().await;
+    tracing::info!("shutting down");
+    Ok(())
+}

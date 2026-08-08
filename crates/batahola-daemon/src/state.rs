@@ -1,0 +1,1632 @@
+//! Shared state and the operations both bus interfaces call into.
+//!
+//! Deliberately free of D-Bus. Calls into a plugin's `Source1` interface go
+//! through [`PluginLink`] instead of a concrete `zbus` proxy, so grant
+//! execution — the part with genuinely tricky behaviour — is testable
+//! against a recording fake, exactly as [`crate::registry`] is testable
+//! without a bus.
+//!
+//! # The deadlock this exists to avoid
+//!
+//! The daemon calls into a plugin (`Source1.Activate`) while that plugin may
+//! call back into the daemon (`Daemon1.AnnounceNode`) with the call still
+//! outstanding. Every method here follows the same shape: lock what is
+//! needed, copy out a decision, drop the lock, *then* make any outbound call
+//! through [`PluginLink`]. No lock is ever held across an `.await` on
+//! [`PluginLink`].
+
+use std::{collections::BTreeMap, time::Instant};
+
+use async_trait::async_trait;
+use batahola_audio::{AudioBackend, CrossfadeConfig, CrossfadeCurve, NodeId, StreamHandle};
+use batahola_core::{
+    ActivationCause, MixMode, PlaybackStatus, PluginId, SourceId, StreamFormat, TrackMetadata,
+    Volume, capability::PluginRole,
+};
+use batahola_ipc::{
+    PROTOCOL_VERSION, SourceDescriptor,
+    wire::{ProtocolVersion, RegistrationReply},
+};
+use tokio::sync::Mutex;
+
+use crate::{
+    fade::{FadeDriver, FadeOutCompletion},
+    registry::{Denial, RegisteredPlugin, Registry, Routing},
+};
+
+/// A call the daemon makes into a plugin's `Source1` interface, abstracted so
+/// grant execution is testable without a bus. [`crate::service::BusPluginLink`]
+/// is the production implementation.
+#[async_trait]
+pub trait PluginLink: std::fmt::Debug + Send + Sync {
+    async fn activate(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        cause: ActivationCause,
+    ) -> Result<(), LinkError>;
+    async fn deactivate(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError>;
+    async fn play(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError>;
+    async fn pause(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError>;
+    async fn stop(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError>;
+    async fn next(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError>;
+    async fn previous(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError>;
+    async fn seek(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        position_us: u64,
+    ) -> Result<(), LinkError>;
+    async fn set_volume(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        volume: Volume,
+    ) -> Result<(), LinkError>;
+}
+
+#[async_trait]
+impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
+    async fn activate(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        cause: ActivationCause,
+    ) -> Result<(), LinkError> {
+        (**self).activate(plugin, source, cause).await
+    }
+
+    async fn deactivate(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        (**self).deactivate(plugin, source).await
+    }
+
+    async fn play(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        (**self).play(plugin, source).await
+    }
+
+    async fn pause(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        (**self).pause(plugin, source).await
+    }
+
+    async fn stop(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        (**self).stop(plugin, source).await
+    }
+
+    async fn next(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        (**self).next(plugin, source).await
+    }
+
+    async fn previous(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+        (**self).previous(plugin, source).await
+    }
+
+    async fn seek(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        position_us: u64,
+    ) -> Result<(), LinkError> {
+        (**self).seek(plugin, source, position_us).await
+    }
+
+    async fn set_volume(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        volume: Volume,
+    ) -> Result<(), LinkError> {
+        (**self).set_volume(plugin, source, volume).await
+    }
+}
+
+/// A failed call into a plugin. Always logged and swallowed — a plugin that
+/// does not answer must not wedge the daemon.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+pub struct LinkError(pub String);
+
+/// Why `Register` was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterError {
+    InvalidPluginId,
+    ProtocolMismatch,
+}
+
+/// State published on `Control1`, kept separately from [`Registry`] because it
+/// mixes things the registry does not track (volume, mute, metadata) with a
+/// copy of things it does (the active source), refreshed whenever the
+/// registry's own view can change.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Published {
+    pub status: PlaybackStatus,
+    pub active_source: Option<SourceId>,
+    pub metadata: TrackMetadata,
+    pub volume: Volume,
+    pub muted: bool,
+}
+
+impl Published {
+    /// The volume actually sent to the graph, accounting for mute.
+    fn effective_volume(&self) -> Volume {
+        if self.muted {
+            Volume::MUTED
+        } else {
+            self.volume
+        }
+    }
+}
+
+/// Everything the two bus interfaces need, guarded by its own lock so a
+/// handler only ever holds the one mutex its current step requires.
+#[derive(Debug)]
+pub struct DaemonState<L: PluginLink> {
+    registry: Mutex<Registry>,
+    backend: Mutex<Box<dyn AudioBackend>>,
+    fade: Mutex<FadeDriver>,
+    /// The stream currently attached for a source, if its node has been
+    /// announced and linked. Absent while a source is active but its plugin
+    /// has not yet announced a node.
+    streams: Mutex<BTreeMap<SourceId, StreamHandle>>,
+    /// Property-match announcements, by the source that made them.
+    ///
+    /// Kept so a match the backend resolves *later* — a phone whose node BlueZ
+    /// creates a moment after the plugin announced it — can be mapped back to
+    /// the source that asked for it. See [`Self::poll_node_matches`].
+    node_matches: Mutex<BTreeMap<SourceId, BTreeMap<String, String>>>,
+    published: Mutex<Published>,
+    link: L,
+    /// Ramp shape for every transition. Configurable per plugin only in
+    /// duration, never in curve — see `DaemonConfig::crossfade_for`.
+    curve: CrossfadeCurve,
+}
+
+impl<L: PluginLink> DaemonState<L> {
+    #[must_use]
+    pub fn new(
+        registry: Registry,
+        backend: Box<dyn AudioBackend>,
+        link: L,
+        curve: CrossfadeCurve,
+    ) -> Self {
+        Self {
+            registry: Mutex::new(registry),
+            backend: Mutex::new(backend),
+            fade: Mutex::new(FadeDriver::new()),
+            streams: Mutex::new(BTreeMap::new()),
+            node_matches: Mutex::new(BTreeMap::new()),
+            published: Mutex::new(Published::default()),
+            link,
+            curve,
+        }
+    }
+
+    /// The sink rate quoted to a newly registering plugin.
+    pub async fn sink_rate_hz(&self) -> u32 {
+        self.backend.lock().await.sink_rate().get()
+    }
+
+    // --- Daemon1 -----------------------------------------------------
+
+    pub async fn register(
+        &self,
+        plugin_id: &str,
+        version: ProtocolVersion,
+        role: u8,
+        sources: Vec<SourceDescriptor>,
+    ) -> Result<RegistrationReply, RegisterError> {
+        let id = PluginId::new(plugin_id);
+        if !id.is_valid() {
+            return Err(RegisterError::InvalidPluginId);
+        }
+        if version.major != PROTOCOL_VERSION.major {
+            return Err(RegisterError::ProtocolMismatch);
+        }
+
+        let sink_rate = self.sink_rate_hz().await;
+        {
+            let mut registry = self.registry.lock().await;
+            registry.add_plugin(RegisteredPlugin {
+                id: id.clone(),
+                role: PluginRole::from_bits_truncate(role),
+                bus_name: id.bus_name(),
+            });
+            registry.set_sources(&id, sources);
+        }
+        self.resync_active().await;
+
+        Ok(RegistrationReply {
+            daemon_version: PROTOCOL_VERSION,
+            sink_rate,
+            target_node: String::new(),
+        })
+    }
+
+    pub async fn unregister(&self, plugin_id: &str) {
+        let id = PluginId::new(plugin_id);
+        let owned = self.sources_owned_by(&id).await;
+
+        {
+            self.registry.lock().await.remove_plugin(&id);
+        }
+        for source in &owned {
+            self.detach_now(source).await;
+        }
+        self.resync_active().await;
+    }
+
+    pub async fn update_sources(&self, plugin_id: &str, sources: Vec<SourceDescriptor>) {
+        let id = PluginId::new(plugin_id);
+        let before = self.sources_owned_by(&id).await;
+        {
+            self.registry.lock().await.set_sources(&id, sources);
+        }
+        let after = self.sources_owned_by(&id).await;
+        // A source that disappeared from this refresh releases whatever it
+        // held, same as an outright unregister of just that one source.
+        for source in before.iter().filter(|s| !after.contains(s)) {
+            self.detach_now(source).await;
+        }
+        self.resync_active().await;
+    }
+
+    /// Record the node a plugin created for `source_id`. If that source is
+    /// currently audible, attach it and start the fade-in.
+    pub async fn announce_node(&self, plugin_id: &str, source_id: &str, node_id: u32) {
+        let _ = plugin_id; // the source id alone identifies the entry to update
+        let source = SourceId::new(source_id);
+        let audible = {
+            let mut registry = self.registry.lock().await;
+            if !registry.set_node(&source, node_id) {
+                return;
+            }
+            registry.audible().contains(&source)
+        };
+        if audible {
+            self.attach_and_fade_in(&source, NodeId(node_id)).await;
+        }
+    }
+
+    /// Record a property-match announcement and try to resolve it now.
+    ///
+    /// Used by sources whose node someone else created — BlueZ's A2DP node,
+    /// an ALSA capture device — so the plugin never learns an id. If the node
+    /// is not in the graph yet, the query stays registered with the backend
+    /// and [`Self::poll_node_matches`] picks it up when it appears.
+    pub async fn announce_node_match(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        properties: BTreeMap<String, String>,
+    ) {
+        let source = SourceId::new(source_id);
+        self.node_matches
+            .lock()
+            .await
+            .insert(source.clone(), properties.clone());
+
+        // Resolving registers the query with the backend as a side effect when
+        // it does not match, which is what makes the polling path work.
+        let resolved = { self.backend.lock().await.resolve_node(&properties) };
+
+        if let Some(node) = resolved {
+            tracing::info!(
+                plugin = plugin_id,
+                source = source_id,
+                node = node.0,
+                ?properties,
+                "node match resolved"
+            );
+            self.announce_node(plugin_id, source_id, node.0).await;
+        } else {
+            tracing::info!(
+                plugin = plugin_id,
+                source = source_id,
+                ?properties,
+                "node match registered; no node in the graph matches it yet"
+            );
+        }
+    }
+
+    /// Attach any registered match that has since found its node.
+    ///
+    /// Polled by the service tick. This is the path a phone connecting after
+    /// its source was announced takes, and the reason `announce_node_match`
+    /// finding nothing is not a failure.
+    pub async fn poll_node_matches(&self) {
+        let newly = { self.backend.lock().await.take_newly_matched() };
+        if newly.is_empty() {
+            return;
+        }
+
+        for (query, node) in newly {
+            // Map the query back to whichever source registered it.
+            let source = {
+                let matches = self.node_matches.lock().await;
+                matches
+                    .iter()
+                    .find(|(_, props)| **props == query)
+                    .map(|(source, _)| source.clone())
+            };
+
+            let Some(source) = source else {
+                tracing::debug!(
+                    ?query,
+                    node = node.0,
+                    "matched node has no source; ignoring"
+                );
+                continue;
+            };
+
+            tracing::info!(%source, node = node.0, "node match resolved late");
+            let plugin = {
+                let registry = self.registry.lock().await;
+                registry
+                    .source(&source)
+                    .map(|entry| entry.plugin.to_string())
+            };
+            let plugin = plugin.unwrap_or_default();
+            self.announce_node(&plugin, source.as_str(), node.0).await;
+        }
+    }
+
+    /// Store metadata, and report whether it belongs to the currently active
+    /// source (in which case `Control1.Metadata` changed).
+    pub async fn report_metadata(&self, source_id: &str, metadata: TrackMetadata) -> bool {
+        let source = SourceId::new(source_id);
+        let is_active = { self.registry.lock().await.active() == Some(&source) };
+        if is_active {
+            self.published.lock().await.metadata = metadata;
+        }
+        is_active
+    }
+
+    /// Apply a status report from a `REMOTE_DRIVEN` source, if it is the
+    /// active one. Reports from anything else are not authoritative and are
+    /// ignored, per the interface contract.
+    pub async fn report_status(&self, source_id: &str, status: PlaybackStatus) -> bool {
+        let source = SourceId::new(source_id);
+        let applies = {
+            let registry = self.registry.lock().await;
+            registry.active() == Some(&source)
+                && registry
+                    .source(&source)
+                    .is_some_and(|entry| entry.capabilities().is_remote_driven())
+        };
+        if applies {
+            self.published.lock().await.status = status;
+        }
+        applies
+    }
+
+    /// A plugin claiming the path. Returns whether it was granted.
+    pub async fn request_activation(&self, source_id: &str) -> bool {
+        let source = SourceId::new(source_id);
+        let routing = { self.registry.lock().await.activate_by_plugin(&source) };
+        self.carry_out(routing).await.is_ok()
+    }
+
+    // --- Control1 ------------------------------------------------------
+
+    pub async fn activate_source(&self, source_id: &str) -> Result<(), Denial> {
+        let source = SourceId::new(source_id);
+        let routing = { self.registry.lock().await.activate_by_user(&source) };
+        self.carry_out(routing).await
+    }
+
+    pub async fn list_sources(&self) -> Vec<SourceDescriptor> {
+        self.registry.lock().await.descriptors()
+    }
+
+    pub async fn control_play(&self) {
+        if let Some((plugin, source)) = self.active_plugin_and_source().await {
+            log_link_error(self.link.play(&plugin, &source).await, "play", &source);
+        }
+    }
+
+    pub async fn control_pause(&self) {
+        if let Some((plugin, source)) = self.active_plugin_and_source().await {
+            log_link_error(self.link.pause(&plugin, &source).await, "pause", &source);
+        }
+    }
+
+    pub async fn control_stop(&self) {
+        if let Some((plugin, source)) = self.active_plugin_and_source().await {
+            log_link_error(self.link.stop(&plugin, &source).await, "stop", &source);
+        }
+    }
+
+    pub async fn control_next(&self) {
+        if let Some((plugin, source)) = self.active_plugin_and_source().await {
+            log_link_error(self.link.next(&plugin, &source).await, "next", &source);
+        }
+    }
+
+    pub async fn control_previous(&self) {
+        if let Some((plugin, source)) = self.active_plugin_and_source().await {
+            log_link_error(
+                self.link.previous(&plugin, &source).await,
+                "previous",
+                &source,
+            );
+        }
+    }
+
+    pub async fn control_seek(&self, position_us: u64) {
+        if let Some((plugin, source)) = self.active_plugin_and_source().await {
+            let result = self.link.seek(&plugin, &source, position_us).await;
+            log_link_error(result, "seek", &source);
+        }
+    }
+
+    #[must_use]
+    pub async fn volume(&self) -> f64 {
+        f64::from(self.published.lock().await.volume.get())
+    }
+
+    /// Apply volume via the graph, unless the active source owns its own
+    /// volume, in which case it is forwarded instead so the signal is not
+    /// attenuated twice.
+    pub async fn set_volume(&self, volume: f64) {
+        #[allow(clippy::cast_possible_truncation)]
+        let volume = Volume::saturating(volume as f32);
+        {
+            self.published.lock().await.volume = volume;
+        }
+        self.apply_volume().await;
+    }
+
+    #[must_use]
+    pub async fn muted(&self) -> bool {
+        self.published.lock().await.muted
+    }
+
+    pub async fn set_muted(&self, muted: bool) {
+        {
+            self.published.lock().await.muted = muted;
+        }
+        self.apply_volume().await;
+    }
+
+    async fn apply_volume(&self) {
+        let (effective, owner) = {
+            let published = self.published.lock().await;
+            (
+                published.effective_volume(),
+                published.active_source.clone(),
+            )
+        };
+        let owns_volume = if let Some(source) = &owner {
+            self.registry
+                .lock()
+                .await
+                .source(source)
+                .is_some_and(|entry| entry.capabilities().owns_volume())
+        } else {
+            false
+        };
+
+        if owns_volume {
+            let source = owner.expect("checked above");
+            let plugin = {
+                self.registry
+                    .lock()
+                    .await
+                    .source(&source)
+                    .map(|e| e.plugin.clone())
+            };
+            if let Some(plugin) = plugin {
+                let result = self.link.set_volume(&plugin, &source, effective).await;
+                log_link_error(result, "set_volume", &source);
+            }
+        } else {
+            let mut backend = self.backend.lock().await;
+            if let Err(err) = backend.set_master_volume(effective) {
+                tracing::warn!(%err, "failed to set master volume");
+            }
+        }
+    }
+
+    #[must_use]
+    pub async fn status(&self) -> PlaybackStatus {
+        self.published.lock().await.status
+    }
+
+    #[must_use]
+    pub async fn active_source(&self) -> Option<SourceId> {
+        self.published.lock().await.active_source.clone()
+    }
+
+    #[must_use]
+    pub async fn metadata(&self) -> TrackMetadata {
+        self.published.lock().await.metadata.clone()
+    }
+
+    /// A copy of everything published, for diffing before and after an
+    /// operation to decide which `PropertiesChanged` signals to emit.
+    #[must_use]
+    pub async fn snapshot(&self) -> Published {
+        self.published.lock().await.clone()
+    }
+
+    // --- Fade ticking, called by the background driver task ------------
+
+    /// Advance every in-flight ramp to `now`, applying gains and running the
+    /// completion of anything that finished.
+    pub async fn tick_fades_at(&self, now: Instant) {
+        let completions = {
+            let mut fade = self.fade.lock().await;
+            let mut backend = self.backend.lock().await;
+            fade.tick(now, &mut **backend)
+        };
+        for completion in completions {
+            self.run_completion(completion).await;
+        }
+    }
+
+    // --- Internals -------------------------------------------------------
+
+    /// Carry out a [`Routing`] decision: fade out what is displaced, activate
+    /// and fade in what changed, and ask for playback when the grant calls
+    /// for it. See the module doc for why no lock survives the `.await`s
+    /// this performs.
+    async fn carry_out(&self, routing: Routing) -> Result<(), Denial> {
+        let grant = match routing {
+            Routing::Grant(grant) => grant,
+            Routing::Deny(denial) => return Err(denial),
+        };
+
+        let now = Instant::now();
+        for source in &grant.stop {
+            self.begin_stop(source, now).await;
+        }
+
+        let plugin = {
+            self.registry
+                .lock()
+                .await
+                .source(&grant.source)
+                .map(|e| e.plugin.clone())
+        };
+        if let Some(plugin) = plugin {
+            if grant.changed {
+                let result = self
+                    .link
+                    .activate(&plugin, &grant.source, grant.cause)
+                    .await;
+                log_link_error(result, "activate", &grant.source);
+            }
+            if grant.should_request_playback() {
+                let result = self.link.play(&plugin, &grant.source).await;
+                log_link_error(result, "play", &grant.source);
+            }
+        }
+
+        if grant.mix == MixMode::Exclusive {
+            let mut published = self.published.lock().await;
+            published.active_source = Some(grant.source.clone());
+            published.status = PlaybackStatus::Playing;
+            if grant.changed {
+                // A newly-linked source has not reported metadata yet; stale
+                // metadata from whatever it replaced must not linger.
+                published.metadata = TrackMetadata::default();
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Begin fading `source` out. A no-op if it was never attached — the
+    /// plugin may not have announced a node before losing the path.
+    async fn begin_stop(&self, source: &SourceId, now: Instant) {
+        let Some(handle) = ({ self.streams.lock().await.remove(source) }) else {
+            return;
+        };
+        let Some(plugin) = ({
+            self.registry
+                .lock()
+                .await
+                .source(source)
+                .map(|e| e.plugin.clone())
+        }) else {
+            return;
+        };
+        let duration = { self.registry.lock().await.crossfade(source) };
+
+        let config = CrossfadeConfig {
+            duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            curve: self.curve,
+        };
+        let completion = FadeOutCompletion {
+            plugin,
+            source: source.clone(),
+            handle,
+        };
+
+        let immediate = {
+            let mut fade = self.fade.lock().await;
+            let mut backend = self.backend.lock().await;
+            fade.fade_out(handle.node, config, now, completion, &mut **backend)
+        };
+        if let Some(completion) = immediate {
+            self.run_completion(completion).await;
+        }
+    }
+
+    /// Attach a newly-announced node and start its fade-in.
+    async fn attach_and_fade_in(&self, source: &SourceId, node: NodeId) {
+        let (format, duration) = {
+            let registry = self.registry.lock().await;
+            let Some(entry) = registry.source(source) else {
+                return;
+            };
+            (
+                StreamFormat::try_from(entry.descriptor.format),
+                registry.crossfade(source),
+            )
+        };
+        let Ok(format) = format else {
+            tracing::warn!(%source, "announced node with an invalid stream format");
+            return;
+        };
+
+        let handle = {
+            let mut backend = self.backend.lock().await;
+            match backend.attach(node, format) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::warn!(%err, %source, "failed to attach node");
+                    return;
+                }
+            }
+        };
+        self.streams.lock().await.insert(source.clone(), handle);
+
+        let config = CrossfadeConfig {
+            duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            curve: self.curve,
+        };
+        let now = Instant::now();
+        let mut fade = self.fade.lock().await;
+        let mut backend = self.backend.lock().await;
+        fade.fade_in(node, config, now, &mut **backend);
+    }
+
+    /// Release a source's stream immediately, with no fade and no attempt to
+    /// tell its plugin — used when the plugin is already gone.
+    async fn detach_now(&self, source: &SourceId) {
+        let Some(handle) = ({ self.streams.lock().await.remove(source) }) else {
+            return;
+        };
+        self.fade.lock().await.cancel(handle.node);
+        let mut backend = self.backend.lock().await;
+        if let Err(err) = backend.detach(handle) {
+            tracing::warn!(%err, %source, "failed to detach node");
+        }
+    }
+
+    /// Tell the plugin to release the path, then unlink the node. Called once
+    /// a fade-out finishes, with no lock held across the plugin call.
+    async fn run_completion(&self, completion: FadeOutCompletion) {
+        let result = self
+            .link
+            .deactivate(&completion.plugin, &completion.source)
+            .await;
+        log_link_error(result, "deactivate", &completion.source);
+
+        let mut backend = self.backend.lock().await;
+        if let Err(err) = backend.detach(completion.handle) {
+            tracing::warn!(%err, source = %completion.source, "failed to detach node");
+        }
+    }
+
+    /// Refresh `published.active_source` from the registry, since routing
+    /// operations that drop a source (a plugin vanishing, a refreshed source
+    /// list) update `Registry` directly rather than going through a grant.
+    async fn resync_active(&self) {
+        let now_active = { self.registry.lock().await.active().cloned() };
+        let mut published = self.published.lock().await;
+        if published.active_source != now_active {
+            let is_none = now_active.is_none();
+            published.active_source.clone_from(&now_active);
+            if is_none {
+                published.status = PlaybackStatus::Stopped;
+                published.metadata = TrackMetadata::default();
+            }
+        }
+    }
+
+    async fn active_plugin_and_source(&self) -> Option<(PluginId, SourceId)> {
+        let registry = self.registry.lock().await;
+        let source = registry.active()?.clone();
+        let plugin = registry.source(&source)?.plugin.clone();
+        Some((plugin, source))
+    }
+
+    async fn sources_owned_by(&self, plugin: &PluginId) -> Vec<SourceId> {
+        let registry = self.registry.lock().await;
+        registry
+            .descriptors()
+            .into_iter()
+            .map(|d| d.source_id())
+            .filter(|id| {
+                registry
+                    .source(id)
+                    .is_some_and(|entry| &entry.plugin == plugin)
+            })
+            .collect()
+    }
+}
+
+fn log_link_error(result: Result<(), LinkError>, op: &'static str, source: &SourceId) {
+    if let Err(err) = result {
+        tracing::warn!(%err, %source, op, "plugin call failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use batahola_audio::{NullBackend, ResamplerMode, SinkConfig};
+    use batahola_core::SourceCapabilities;
+    use batahola_ipc::wire::{ClockWire, StreamFormatWire};
+
+    use super::*;
+    use crate::config::DaemonConfig;
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Event {
+        Activate(PluginId, SourceId, ActivationCause),
+        Deactivate(PluginId, SourceId),
+        Play(PluginId, SourceId),
+        Pause(PluginId, SourceId),
+        Stop(PluginId, SourceId),
+        Next(PluginId, SourceId),
+        Previous(PluginId, SourceId),
+        Seek(PluginId, SourceId, u64),
+        SetVolume(PluginId, SourceId, f32),
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeLink {
+        events: StdMutex<Vec<Event>>,
+    }
+
+    impl FakeLink {
+        fn events(&self) -> Vec<Event> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn push(&self, event: Event) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    #[async_trait]
+    impl PluginLink for FakeLink {
+        async fn activate(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            cause: ActivationCause,
+        ) -> Result<(), LinkError> {
+            self.push(Event::Activate(plugin.clone(), source.clone(), cause));
+            Ok(())
+        }
+
+        async fn deactivate(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+            self.push(Event::Deactivate(plugin.clone(), source.clone()));
+            Ok(())
+        }
+
+        async fn play(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+            self.push(Event::Play(plugin.clone(), source.clone()));
+            Ok(())
+        }
+
+        async fn pause(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+            self.push(Event::Pause(plugin.clone(), source.clone()));
+            Ok(())
+        }
+
+        async fn stop(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+            self.push(Event::Stop(plugin.clone(), source.clone()));
+            Ok(())
+        }
+
+        async fn next(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+            self.push(Event::Next(plugin.clone(), source.clone()));
+            Ok(())
+        }
+
+        async fn previous(&self, plugin: &PluginId, source: &SourceId) -> Result<(), LinkError> {
+            self.push(Event::Previous(plugin.clone(), source.clone()));
+            Ok(())
+        }
+
+        async fn seek(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            position_us: u64,
+        ) -> Result<(), LinkError> {
+            self.push(Event::Seek(plugin.clone(), source.clone(), position_us));
+            Ok(())
+        }
+
+        async fn set_volume(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            volume: Volume,
+        ) -> Result<(), LinkError> {
+            self.push(Event::SetVolume(
+                plugin.clone(),
+                source.clone(),
+                volume.get(),
+            ));
+            Ok(())
+        }
+    }
+
+    /// Wraps [`NullBackend`] to make the master volume it was told to apply
+    /// observable from outside the `Box<dyn AudioBackend>` the state holds.
+    /// A fake PipeWire graph: node ids by the properties that name them.
+    type FakeGraph = Arc<StdMutex<Vec<(BTreeMap<String, String>, u32)>>>;
+
+    #[derive(Debug)]
+    struct SpyBackend {
+        inner: NullBackend,
+        master_volume: Arc<StdMutex<Volume>>,
+        /// Node ids this fake graph "contains", by the properties that name
+        /// them — stands in for the PipeWire registry.
+        graph: FakeGraph,
+        /// Queries that found nothing, awaiting a node appearing later.
+        pending: Arc<StdMutex<Vec<BTreeMap<String, String>>>>,
+    }
+
+    impl AudioBackend for SpyBackend {
+        fn sink_rate(&self) -> batahola_core::SampleRate {
+            self.inner.sink_rate()
+        }
+
+        fn resolve_node(&self, properties: &BTreeMap<String, String>) -> Option<NodeId> {
+            let found = self
+                .graph
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(props, _)| properties.iter().all(|(k, v)| props.get(k) == Some(v)))
+                .map(|(_, id)| NodeId(*id));
+
+            // Mirrors the real backend: a query that matches nothing is
+            // remembered, which is what makes the polling path work.
+            if found.is_none() {
+                self.pending.lock().unwrap().push(properties.clone());
+            }
+            found
+        }
+
+        fn take_newly_matched(&self) -> Vec<(BTreeMap<String, String>, NodeId)> {
+            let graph = self.graph.lock().unwrap();
+            let mut pending = self.pending.lock().unwrap();
+            let mut matched = Vec::new();
+
+            pending.retain(|query| {
+                if let Some((_, id)) = graph
+                    .iter()
+                    .find(|(props, _)| query.iter().all(|(k, v)| props.get(k) == Some(v)))
+                {
+                    matched.push((query.clone(), NodeId(*id)));
+                    false
+                } else {
+                    true
+                }
+            });
+            matched
+        }
+
+        fn attach(
+            &mut self,
+            node: NodeId,
+            format: StreamFormat,
+        ) -> batahola_core::Result<StreamHandle> {
+            self.inner.attach(node, format)
+        }
+
+        fn detach(&mut self, handle: StreamHandle) -> batahola_core::Result<()> {
+            self.inner.detach(handle)
+        }
+
+        fn set_master_volume(&mut self, volume: Volume) -> batahola_core::Result<()> {
+            *self.master_volume.lock().unwrap() = volume;
+            self.inner.set_master_volume(volume)
+        }
+
+        fn set_node_gain(&mut self, node: NodeId, gain: f32) -> batahola_core::Result<()> {
+            self.inner.set_node_gain(node, gain)
+        }
+
+        fn attached(&self) -> Vec<StreamHandle> {
+            self.inner.attached()
+        }
+    }
+
+    fn format() -> StreamFormatWire {
+        StreamFormatWire {
+            rate: 44_100,
+            channels: 2,
+            sample_format: 3,
+            clock: ClockWire {
+                kind: 0,
+                shares_mclk: false,
+            },
+        }
+    }
+
+    fn descriptor(id: &str, mix: MixMode, capabilities: SourceCapabilities) -> SourceDescriptor {
+        SourceDescriptor {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            capabilities: capabilities.bits(),
+            format: format(),
+            icon_name: String::new(),
+            default_mix: mix.as_u8(),
+        }
+    }
+
+    /// A daemon with `cast0` (plugin `cast`) and `bt0` (plugin
+    /// `bluetooth`, `OWN_VOLUME` and `REMOTE_DRIVEN`) registered, sharing one
+    /// `FakeLink` and one `SpyBackend` for assertions.
+    struct Harness {
+        state: DaemonState<Arc<FakeLink>>,
+        link: Arc<FakeLink>,
+        master_volume: Arc<StdMutex<Volume>>,
+        /// The fake PipeWire graph, so a test can make a node appear.
+        graph: FakeGraph,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let mut registry = Registry::new(DaemonConfig::default());
+            registry.add_plugin(RegisteredPlugin {
+                id: PluginId::new("cast"),
+                role: PluginRole::SOURCE,
+                bus_name: PluginId::new("cast").bus_name(),
+            });
+            registry.set_sources(
+                &PluginId::new("cast"),
+                vec![descriptor(
+                    "cast0",
+                    MixMode::Exclusive,
+                    SourceCapabilities::LIVE_STREAM,
+                )],
+            );
+            registry.add_plugin(RegisteredPlugin {
+                id: PluginId::new("bluetooth"),
+                role: PluginRole::SOURCE,
+                bus_name: PluginId::new("bluetooth").bus_name(),
+            });
+            registry.set_sources(
+                &PluginId::new("bluetooth"),
+                vec![descriptor(
+                    "bt0",
+                    MixMode::Exclusive,
+                    SourceCapabilities::LIVE_STREAM
+                        | SourceCapabilities::OWN_VOLUME
+                        | SourceCapabilities::REMOTE_DRIVEN,
+                )],
+            );
+            registry.add_plugin(RegisteredPlugin {
+                id: PluginId::new("chime"),
+                role: PluginRole::SOURCE,
+                bus_name: PluginId::new("chime").bus_name(),
+            });
+            registry.set_sources(
+                &PluginId::new("chime"),
+                vec![descriptor(
+                    "doorbell",
+                    MixMode::Parallel,
+                    SourceCapabilities::LIVE_STREAM,
+                )],
+            );
+
+            let master_volume = Arc::new(StdMutex::new(Volume::default()));
+            let graph = Arc::new(StdMutex::new(Vec::new()));
+            let backend: Box<dyn AudioBackend> = Box::new(SpyBackend {
+                inner: NullBackend::new(&SinkConfig::default()).unwrap(),
+                master_volume: master_volume.clone(),
+                graph: graph.clone(),
+                pending: Arc::new(StdMutex::new(Vec::new())),
+            });
+            let link = Arc::new(FakeLink::default());
+            let state = DaemonState::new(registry, backend, link.clone(), CrossfadeCurve::Linear);
+            Self {
+                state,
+                link,
+                master_volume,
+                graph,
+            }
+        }
+
+        /// The node currently recorded for `source`, if any.
+        async fn node_of(&self, source: &str) -> Option<u32> {
+            self.state
+                .registry
+                .lock()
+                .await
+                .source(&SourceId::new(source))
+                .and_then(|entry| entry.node_id)
+        }
+
+        /// Put a node into the fake graph, as BlueZ does on connect.
+        fn add_node(&self, properties: &[(&str, &str)], node_id: u32) {
+            let props: BTreeMap<String, String> = properties
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            self.graph.lock().unwrap().push((props, node_id));
+        }
+
+        /// Attach a node for `source`, as if its plugin had just announced it.
+        async fn announce(&self, plugin: &str, source: &str, node: u32) {
+            self.state.announce_node(plugin, source, node).await;
+        }
+    }
+
+    // --- node matching -----------------------------------------------------
+    //
+    // Bluetooth and aux never learn a node id: BlueZ and the session manager
+    // create those nodes. They name the node by property match instead, and
+    // these tests cover the two orderings that produce audio or silence.
+
+    #[tokio::test]
+    async fn a_match_announced_after_its_node_exists_attaches_immediately() {
+        let harness = Harness::new();
+        harness.add_node(&[("api.bluez5.address", "AA:BB:CC:DD:EE:FF")], 42);
+
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .announce_node_match(
+                "bluetooth",
+                "bt0",
+                [(
+                    "api.bluez5.address".to_owned(),
+                    "AA:BB:CC:DD:EE:FF".to_owned(),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .await;
+
+        assert_eq!(
+            harness.node_of("bt0").await,
+            Some(42),
+            "the node was already in the graph, so no polling should be needed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_match_announced_before_its_node_exists_attaches_when_it_appears() {
+        // The normal Bluetooth ordering: the plugin announces as the device
+        // connects, and BlueZ creates the node a moment later. Before the
+        // match path was wired up this case produced permanent silence.
+        let harness = Harness::new();
+
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .announce_node_match(
+                "bluetooth",
+                "bt0",
+                [(
+                    "api.bluez5.address".to_owned(),
+                    "AA:BB:CC:DD:EE:FF".to_owned(),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .await;
+
+        assert_eq!(
+            harness.node_of("bt0").await,
+            None,
+            "nothing in the graph matches yet"
+        );
+
+        harness.add_node(&[("api.bluez5.address", "AA:BB:CC:DD:EE:FF")], 7);
+        harness.state.poll_node_matches().await;
+
+        assert_eq!(harness.node_of("bt0").await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn polling_is_idempotent_once_a_match_has_been_claimed() {
+        let harness = Harness::new();
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .announce_node_match(
+                "bluetooth",
+                "bt0",
+                [(
+                    "api.bluez5.address".to_owned(),
+                    "AA:BB:CC:DD:EE:FF".to_owned(),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .await;
+        harness.add_node(&[("api.bluez5.address", "AA:BB:CC:DD:EE:FF")], 7);
+
+        harness.state.poll_node_matches().await;
+        harness.state.poll_node_matches().await;
+
+        assert_eq!(harness.node_of("bt0").await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_node_matching_no_announced_source_is_ignored() {
+        // Every other node in the graph — the sink, other applications —
+        // shows up here and must not be mistaken for somebody's source.
+        let harness = Harness::new();
+        harness.add_node(&[("node.name", "some.other.app")], 99);
+
+        harness.state.poll_node_matches().await;
+
+        assert_eq!(harness.node_of("bt0").await, None);
+        assert_eq!(harness.node_of("cast0").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_match_requires_every_property_to_agree() {
+        let harness = Harness::new();
+        harness.add_node(
+            &[
+                ("api.bluez5.address", "AA:BB:CC:DD:EE:FF"),
+                ("media.class", "Audio/Source"),
+            ],
+            5,
+        );
+
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .announce_node_match(
+                "bluetooth",
+                "bt0",
+                [
+                    (
+                        "api.bluez5.address".to_owned(),
+                        "AA:BB:CC:DD:EE:FF".to_owned(),
+                    ),
+                    ("media.class".to_owned(), "Audio/Sink".to_owned()),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await;
+
+        assert_eq!(
+            harness.node_of("bt0").await,
+            None,
+            "the address agrees but the class does not; a partial match is not a match"
+        );
+    }
+
+    // --- grant execution -------------------------------------------------
+
+    #[tokio::test]
+    async fn a_user_selecting_a_source_activates_it_and_asks_it_to_play() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+
+        assert_eq!(
+            h.link.events(),
+            vec![
+                Event::Activate(
+                    PluginId::new("cast"),
+                    SourceId::new("cast0"),
+                    ActivationCause::UserSelected
+                ),
+                Event::Play(PluginId::new("cast"), SourceId::new("cast0")),
+            ]
+        );
+        assert_eq!(
+            h.state.active_source().await,
+            Some(SourceId::new("cast0"))
+        );
+        assert_eq!(h.state.status().await, PlaybackStatus::Playing);
+    }
+
+    #[tokio::test]
+    async fn a_plugin_claiming_the_path_is_activated_without_a_play_command() {
+        let h = Harness::new();
+        assert!(h.state.request_activation("bt0").await);
+
+        assert_eq!(
+            h.link.events(),
+            vec![Event::Activate(
+                PluginId::new("bluetooth"),
+                SourceId::new("bt0"),
+                ActivationCause::PluginInitiated
+            )],
+            "already playing; a redundant play command must not be sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_the_active_source_deactivates_the_one_it_displaced() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        h.announce("cast", "cast0", 1).await;
+        h.link.events.lock().unwrap().clear();
+
+        h.state.activate_source("bt0").await.unwrap();
+        h.announce("bluetooth", "bt0", 2).await;
+
+        let events = h.link.events();
+        assert!(
+            events.contains(&Event::Activate(
+                PluginId::new("bluetooth"),
+                SourceId::new("bt0"),
+                ActivationCause::UserSelected
+            )),
+            "{events:?}"
+        );
+        // The fade-out is 500ms by default, so the outgoing plugin has not
+        // been deactivated yet — only once the ramp completes.
+        assert!(
+            !events.contains(&Event::Deactivate(
+                PluginId::new("cast"),
+                SourceId::new("cast0")
+            )),
+            "deactivate must wait for the fade-out to finish: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_instant_crossfade_deactivates_the_displaced_source_right_away() {
+        let mut config = DaemonConfig::default();
+        config.routing.crossfade.duration_ms = 0;
+        let mut registry = Registry::new(config);
+        registry.add_plugin(RegisteredPlugin {
+            id: PluginId::new("cast"),
+            role: PluginRole::SOURCE,
+            bus_name: PluginId::new("cast").bus_name(),
+        });
+        registry.set_sources(
+            &PluginId::new("cast"),
+            vec![descriptor(
+                "cast0",
+                MixMode::Exclusive,
+                SourceCapabilities::LIVE_STREAM,
+            )],
+        );
+        registry.add_plugin(RegisteredPlugin {
+            id: PluginId::new("bluetooth"),
+            role: PluginRole::SOURCE,
+            bus_name: PluginId::new("bluetooth").bus_name(),
+        });
+        registry.set_sources(
+            &PluginId::new("bluetooth"),
+            vec![descriptor(
+                "bt0",
+                MixMode::Exclusive,
+                SourceCapabilities::LIVE_STREAM,
+            )],
+        );
+        let backend: Box<dyn AudioBackend> =
+            Box::new(NullBackend::new(&SinkConfig::default()).unwrap());
+        let link = Arc::new(FakeLink::default());
+        let state = DaemonState::new(registry, backend, link.clone(), CrossfadeCurve::Linear);
+
+        state.activate_source("cast0").await.unwrap();
+        state.announce_node("cast", "cast0", 1).await;
+        link.events.lock().unwrap().clear();
+
+        state.activate_source("bt0").await.unwrap();
+
+        assert!(
+            link.events().contains(&Event::Deactivate(
+                PluginId::new("cast"),
+                SourceId::new("cast0")
+            )),
+            "a zero-length crossfade must deactivate the displaced source immediately: {:?}",
+            link.events()
+        );
+    }
+
+    #[tokio::test]
+    async fn reselecting_the_active_source_replays_without_a_redundant_activate() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        h.link.events.lock().unwrap().clear();
+
+        h.state.activate_source("cast0").await.unwrap();
+
+        assert_eq!(
+            h.link.events(),
+            vec![Event::Play(
+                PluginId::new("cast"),
+                SourceId::new("cast0")
+            )],
+            "the graph is already correct; only a fresh play command is needed"
+        );
+    }
+
+    #[tokio::test]
+    async fn activating_an_unknown_source_is_reported_as_denied() {
+        let h = Harness::new();
+        let err = h.state.activate_source("nope").await.unwrap_err();
+        assert_eq!(err, Denial::UnknownSource);
+        assert!(h.link.events().is_empty());
+    }
+
+    // --- node announcement ------------------------------------------------
+
+    #[tokio::test]
+    async fn a_node_announced_for_the_active_source_is_attached() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+
+        h.announce("cast", "cast0", 42).await;
+
+        let attached = { h.state.backend.lock().await.attached() };
+        // 44.1 kHz into the 46.8 kHz default sink is not bit-perfect; the
+        // point of the assertion is that the real resampling policy ran, per
+        // `NullBackend`'s doc comment, not that this particular ratio is
+        // meaningful here.
+        assert_eq!(
+            attached,
+            vec![StreamHandle {
+                node: NodeId(42),
+                mode: ResamplerMode::FixedRatio {
+                    numerator: 52,
+                    denominator: 49
+                }
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_announced_for_an_inactive_source_is_recorded_but_not_attached() {
+        let h = Harness::new();
+        // cast0 is never activated.
+        h.announce("cast", "cast0", 42).await;
+
+        let attached = { h.state.backend.lock().await.attached() };
+        assert!(
+            attached.is_empty(),
+            "nothing should be linked until the source is audible"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_parallel_source_is_attached_once_its_node_is_announced() {
+        let h = Harness::new();
+        h.state.activate_source("doorbell").await.unwrap();
+
+        h.announce("chime", "doorbell", 9).await;
+
+        let attached = { h.state.backend.lock().await.attached() };
+        assert_eq!(attached.len(), 1);
+    }
+
+    // --- volume routing ----------------------------------------------------
+
+    #[tokio::test]
+    async fn volume_for_an_ordinary_source_goes_to_the_graph() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+
+        h.state.set_volume(0.25).await;
+
+        assert!(((*h.master_volume.lock().unwrap()).get() - 0.25).abs() < f32::EPSILON);
+        assert!(
+            !h.link
+                .events()
+                .iter()
+                .any(|e| matches!(e, Event::SetVolume(..))),
+            "an ordinary source must not receive a direct volume call"
+        );
+    }
+
+    #[tokio::test]
+    async fn volume_for_an_own_volume_source_is_forwarded_instead_of_applied_in_the_graph() {
+        let h = Harness::new();
+        h.state.activate_source("bt0").await.unwrap();
+        let before = *h.master_volume.lock().unwrap();
+
+        h.state.set_volume(0.6).await;
+
+        assert_eq!(
+            *h.master_volume.lock().unwrap(),
+            before,
+            "the graph must not attenuate a source that applies its own volume"
+        );
+        assert!(h.link.events().contains(&Event::SetVolume(
+            PluginId::new("bluetooth"),
+            SourceId::new("bt0"),
+            0.6
+        )));
+    }
+
+    #[tokio::test]
+    async fn muting_zeroes_the_graph_volume_without_forgetting_the_level() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        h.state.set_volume(0.8).await;
+
+        h.state.set_muted(true).await;
+        assert!((*h.master_volume.lock().unwrap()).get().abs() < f32::EPSILON);
+
+        h.state.set_muted(false).await;
+        assert!((h.state.volume().await - 0.8).abs() < 1e-6);
+    }
+
+    // --- registration ------------------------------------------------------
+
+    #[tokio::test]
+    async fn an_invalid_plugin_id_is_rejected() {
+        let h = Harness::new();
+        let err = h
+            .state
+            .register(
+                "2bad",
+                ProtocolVersion { major: 1, minor: 1 },
+                PluginRole::SOURCE.bits(),
+                vec![],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, RegisterError::InvalidPluginId);
+    }
+
+    #[tokio::test]
+    async fn a_protocol_major_mismatch_is_rejected() {
+        let h = Harness::new();
+        let err = h
+            .state
+            .register(
+                "newplugin",
+                ProtocolVersion { major: 2, minor: 0 },
+                PluginRole::SOURCE.bits(),
+                vec![],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, RegisterError::ProtocolMismatch);
+    }
+
+    #[tokio::test]
+    async fn a_compatible_minor_mismatch_is_accepted() {
+        let h = Harness::new();
+        let reply = h
+            .state
+            .register(
+                "newplugin",
+                ProtocolVersion { major: 1, minor: 0 },
+                PluginRole::SOURCE.bits(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.daemon_version, PROTOCOL_VERSION);
+        assert!(reply.target_node.is_empty());
+    }
+
+    // --- lifecycle -----------------------------------------------------
+
+    #[tokio::test]
+    async fn unregistering_the_active_plugin_stops_and_detaches_it() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        h.announce("cast", "cast0", 1).await;
+
+        h.state.unregister("cast").await;
+
+        assert_eq!(h.state.active_source().await, None);
+        assert_eq!(h.state.status().await, PlaybackStatus::Stopped);
+        let attached = { h.state.backend.lock().await.attached() };
+        assert!(
+            attached.is_empty(),
+            "a crashed plugin's node must not linger in the graph"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_source_list_that_drops_the_active_source_releases_the_path() {
+        let h = Harness::new();
+        h.state.activate_source("bt0").await.unwrap();
+        h.announce("bluetooth", "bt0", 7).await;
+
+        h.state.update_sources("bluetooth", vec![]).await;
+
+        assert_eq!(h.state.active_source().await, None);
+        let attached = { h.state.backend.lock().await.attached() };
+        assert!(attached.is_empty());
+    }
+
+    // --- transport forwarding ------------------------------------------
+
+    #[tokio::test]
+    async fn play_with_no_active_source_is_a_no_op() {
+        let h = Harness::new();
+        h.state.control_play().await;
+        assert!(h.link.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn transport_commands_forward_to_the_active_source() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        h.link.events.lock().unwrap().clear();
+
+        h.state.control_pause().await;
+        h.state.control_next().await;
+        h.state.control_seek(5_000_000).await;
+
+        assert_eq!(
+            h.link.events(),
+            vec![
+                Event::Pause(PluginId::new("cast"), SourceId::new("cast0")),
+                Event::Next(PluginId::new("cast"), SourceId::new("cast0")),
+                Event::Seek(
+                    PluginId::new("cast"),
+                    SourceId::new("cast0"),
+                    5_000_000
+                ),
+            ]
+        );
+    }
+
+    // --- metadata and status --------------------------------------------
+
+    #[tokio::test]
+    async fn metadata_for_an_inactive_source_is_ignored() {
+        let h = Harness::new();
+        h.state.activate_source("bt0").await.unwrap();
+
+        let changed = h
+            .state
+            .report_metadata(
+                "cast0",
+                TrackMetadata {
+                    title: Some("Suzanne".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        assert!(!changed);
+        assert_eq!(h.state.metadata().await, TrackMetadata::default());
+    }
+
+    #[tokio::test]
+    async fn status_from_a_non_remote_driven_source_is_ignored() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        let before = h.state.status().await;
+
+        let changed = h
+            .state
+            .report_status("cast0", PlaybackStatus::Paused)
+            .await;
+
+        assert!(!changed, "cast0 does not advertise REMOTE_DRIVEN");
+        assert_eq!(h.state.status().await, before);
+    }
+
+    #[tokio::test]
+    async fn status_from_a_remote_driven_active_source_is_applied() {
+        let h = Harness::new();
+        h.state.activate_source("bt0").await.unwrap();
+
+        let changed = h.state.report_status("bt0", PlaybackStatus::Paused).await;
+
+        assert!(changed);
+        assert_eq!(h.state.status().await, PlaybackStatus::Paused);
+    }
+}
