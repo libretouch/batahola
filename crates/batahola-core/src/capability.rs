@@ -51,6 +51,23 @@ bitflags! {
         /// authority rather than the other way round.
         const REMOTE_DRIVEN = 1 << 12;
 
+        /// The source offers named actions beyond transport — "like this
+        /// track", "enter pairing mode", "add to favourites".
+        ///
+        /// The daemon routes them and never interprets them, which is why
+        /// there is one bit rather than one per action: what a thumbs-up
+        /// means is the plugin's business.
+        const ACTIONS = 1 << 13;
+
+        /// The source's audio must not be captured.
+        ///
+        /// A declaration, not a guarantee. On a device the user physically
+        /// controls, capture cannot be prevented — this exists so the daemon
+        /// can refuse the routes that *are* enforceable, chiefly sending the
+        /// audio off the device over a network, and can decline monitor
+        /// links. It is not DRM and the daemon never claims that it is.
+        const PROTECTED_CONTENT = 1 << 14;
+
         /// The common set for a local, fully controllable library source.
         const LOCAL_LIBRARY = Self::PLAY.bits()
             | Self::PAUSE.bits()
@@ -83,6 +100,17 @@ impl SourceCapabilities {
     pub const fn owns_volume(self) -> bool {
         self.contains(Self::OWN_VOLUME)
     }
+
+    /// Whether this source's audio may leave the device.
+    ///
+    /// The one capture route a daemon can genuinely close is the network one,
+    /// because it is the only one that does not require physical access. Any
+    /// streaming or multi-room output must consult this before adding a
+    /// source to a group.
+    #[must_use]
+    pub const fn may_leave_the_device(self) -> bool {
+        !self.contains(Self::PROTECTED_CONTENT)
+    }
 }
 
 #[cfg(test)]
@@ -110,6 +138,30 @@ mod tests {
         assert!(files.contains(SourceCapabilities::SEEK | SourceCapabilities::QUEUE));
         assert!(!files.owns_volume());
         assert!(!files.is_remote_driven());
+    }
+
+    #[test]
+    fn an_ordinary_source_may_leave_the_device() {
+        assert!(SourceCapabilities::LOCAL_LIBRARY.may_leave_the_device());
+        assert!(SourceCapabilities::LIVE_STREAM.may_leave_the_device());
+    }
+
+    #[test]
+    fn protected_content_may_not_leave_the_device() {
+        // The only capture route a daemon can genuinely close is the network
+        // one; everything else needs physical access it cannot deny.
+        let protected = SourceCapabilities::LIVE_STREAM | SourceCapabilities::PROTECTED_CONTENT;
+        assert!(!protected.may_leave_the_device());
+    }
+
+    #[test]
+    fn protection_is_independent_of_every_other_capability() {
+        // A protected source is otherwise ordinary: it still seeks, browses,
+        // and reports metadata. Nothing else may be inferred from the bit.
+        let protected = SourceCapabilities::LOCAL_LIBRARY | SourceCapabilities::PROTECTED_CONTENT;
+        assert!(protected.contains(SourceCapabilities::SEEK));
+        assert!(protected.contains(SourceCapabilities::BROWSE));
+        assert!(!protected.is_remote_driven());
     }
 
     #[test]

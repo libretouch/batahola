@@ -133,6 +133,19 @@ impl PluginLink for BusPluginLink {
             .map_err(to_link_error)
     }
 
+    async fn load(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        item_id: &str,
+    ) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .load(source.as_str(), item_id)
+            .await
+            .map_err(to_link_error)
+    }
+
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -222,6 +235,19 @@ async fn publish_changes(app: &AppState, before: Published) {
         && let Err(err) = control.metadata_changed(&app.emitter).await
     {
         tracing::debug!(%err, "failed to emit Metadata change");
+    }
+}
+
+/// Emit `Control1.SourceActivated`, telling control surfaces *why* a source
+/// took the path.
+///
+/// A control daemon that wakes the device on playback needs the distinction:
+/// waking because a person pressed a button should resume playback, waking
+/// because a source started on its own should not, since it is already
+/// playing. Inferring that from a `Status` change is a race.
+async fn announce_activation(app: &AppState, source_id: &str, cause: ActivationCause) {
+    if let Err(err) = app.emitter.source_activated(source_id, cause.as_u8()).await {
+        tracing::debug!(%err, "failed to emit SourceActivated");
     }
 }
 
@@ -321,6 +347,9 @@ impl DaemonService {
         let before = self.0.daemon.snapshot().await;
         let granted = self.0.daemon.request_activation(source_id).await;
         publish_changes(&self.0, before).await;
+        if granted {
+            announce_activation(&self.0, source_id, ActivationCause::PluginInitiated).await;
+        }
         granted
     }
 }
@@ -351,6 +380,51 @@ impl ControlService {
         self.0.daemon.control_seek(position_us).await;
     }
 
+    /// Activate a source and load an item within it — how a preset resolves.
+    async fn activate_source_item(&self, source_id: &str, item_id: &str) -> zbus::fdo::Result<()> {
+        let before = self.0.daemon.snapshot().await;
+        self.0
+            .daemon
+            .activate_source_item(source_id, item_id)
+            .await
+            .map_err(denial_to_fdo)?;
+        publish_changes(&self.0, before).await;
+        announce_activation(&self.0, source_id, ActivationCause::UserSelected).await;
+        Ok(())
+    }
+
+    /// Release the audio path so the sink can close and the codec suspend.
+    ///
+    /// The device's power state belongs to whatever control daemon owns the
+    /// amplifier and display; this is only the audio half of it.
+    async fn suspend(&self) {
+        let before = self.0.daemon.snapshot().await;
+        self.0.daemon.suspend().await;
+        publish_changes(&self.0, before).await;
+        let control = ControlService(self.0.clone());
+        if let Err(err) = control.suspended_changed(&self.0.emitter).await {
+            tracing::debug!(%err, "failed to emit Suspended change");
+        }
+    }
+
+    async fn resume(&self) {
+        let before = self.0.daemon.snapshot().await;
+        self.0.daemon.resume().await;
+        publish_changes(&self.0, before).await;
+        let control = ControlService(self.0.clone());
+        if let Err(err) = control.suspended_changed(&self.0.emitter).await {
+            tracing::debug!(%err, "failed to emit Suspended change");
+        }
+        if let Some(active) = self.0.daemon.active_source().await {
+            announce_activation(&self.0, active.as_str(), ActivationCause::UserSelected).await;
+        }
+    }
+
+    #[zbus(property)]
+    async fn suspended(&self) -> bool {
+        self.0.daemon.suspended().await
+    }
+
     async fn activate_source(&self, source_id: &str) -> zbus::fdo::Result<()> {
         let before = self.0.daemon.snapshot().await;
         self.0
@@ -359,6 +433,7 @@ impl ControlService {
             .await
             .map_err(denial_to_fdo)?;
         publish_changes(&self.0, before).await;
+        announce_activation(&self.0, source_id, ActivationCause::UserSelected).await;
         Ok(())
     }
 
@@ -411,6 +486,16 @@ impl ControlService {
     async fn sources_changed(
         signal_emitter: &SignalEmitter<'_>,
         sources: Vec<SourceDescriptor>,
+    ) -> zbus::Result<()>;
+
+    /// Emitted when a source takes the audio path, carrying why.
+    ///
+    /// See [`announce_activation`] for what a control surface does with it.
+    #[zbus(signal)]
+    async fn source_activated(
+        signal_emitter: &SignalEmitter<'_>,
+        source_id: &str,
+        cause: u8,
     ) -> zbus::Result<()>;
 
     /// Emitted on every position update while playing. Not driven by this

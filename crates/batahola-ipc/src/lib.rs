@@ -36,4 +36,4 @@ pub use wire::{ProtocolVersion, RegistrationReply, SourceDescriptor, StreamForma
 ///
 /// Bump the major on any breaking change to method signatures or to the
 /// meaning of the audio-node handshake; bump the minor for additive changes.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 2 };

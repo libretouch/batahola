@@ -111,6 +111,42 @@ pub trait Control {
     /// Make a source active, tearing down whatever held the graph before.
     fn activate_source(&self, source_id: &str) -> zbus::Result<()>;
 
+    /// Make a source active and load a specific item within it.
+    ///
+    /// What a preset is built from: `item_id` is opaque to the daemon and is
+    /// passed through to `Source1.Load` — a stream URL, a service URI, a UPnP
+    /// object id. Fails if the source does not support loading.
+    ///
+    /// Since protocol 1.2.
+    fn activate_source_item(&self, source_id: &str, item_id: &str) -> zbus::Result<()>;
+
+    /// Release the audio path entirely: fade out, deactivate the active
+    /// source, and drop every link so the sink can close.
+    ///
+    /// Distinct from `Stop`, which halts playback but keeps the source
+    /// selected and its node linked. Suspend exists for device standby, where
+    /// the amplifier is powered down and the codec must be allowed to
+    /// suspend — leaving the sink open keeps the DAC clock running and
+    /// defeats the point.
+    ///
+    /// Since protocol 1.2.
+    fn suspend(&self) -> zbus::Result<()>;
+
+    /// Re-acquire the audio path after [`Self::suspend`].
+    ///
+    /// Reactivates whatever was active when suspended, with
+    /// `ActivationCause::UserSelected`, so a source whose backend can be told
+    /// to start playing is told to. Does nothing if not suspended.
+    ///
+    /// Since protocol 1.2.
+    fn resume(&self) -> zbus::Result<()>;
+
+    /// Whether the audio path is currently released.
+    ///
+    /// Since protocol 1.2.
+    #[zbus(property)]
+    fn suspended(&self) -> zbus::Result<bool>;
+
     /// All sources currently offered, across every registered plugin.
     fn list_sources(&self) -> zbus::Result<Vec<SourceDescriptor>>;
 
@@ -138,6 +174,20 @@ pub trait Control {
     /// Emitted whenever the set of available sources changes.
     #[zbus(signal)]
     fn sources_changed(&self, sources: Vec<SourceDescriptor>) -> zbus::Result<()>;
+
+    /// Emitted when a source takes the audio path, carrying *why*.
+    ///
+    /// `cause` is [`ActivationCause::as_u8`]. A control surface that wakes the
+    /// device on playback needs this: waking because a person pressed a button
+    /// should resume playback, waking because a source started on its own
+    /// should not, since it is already playing. The daemon knows which it was;
+    /// inferring it from a `Status` change is a race.
+    ///
+    /// [`ActivationCause::as_u8`]: batahola_core::ActivationCause::as_u8
+    ///
+    /// Since protocol 1.2.
+    #[zbus(signal)]
+    fn source_activated(&self, source_id: &str, cause: u8) -> zbus::Result<()>;
 
     /// Emitted on every position update while playing.
     ///

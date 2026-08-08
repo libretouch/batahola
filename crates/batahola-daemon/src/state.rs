@@ -57,6 +57,14 @@ pub trait PluginLink: std::fmt::Debug + Send + Sync {
         source: &SourceId,
         position_us: u64,
     ) -> Result<(), LinkError>;
+    /// Load a specific item within a source. Used by presets, where a control
+    /// surface names both the source and what to play from it.
+    async fn load(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        item_id: &str,
+    ) -> Result<(), LinkError>;
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -107,6 +115,15 @@ impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
         position_us: u64,
     ) -> Result<(), LinkError> {
         (**self).seek(plugin, source, position_us).await
+    }
+
+    async fn load(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        item_id: &str,
+    ) -> Result<(), LinkError> {
+        (**self).load(plugin, source, item_id).await
     }
 
     async fn set_volume(
@@ -174,6 +191,13 @@ pub struct DaemonState<L: PluginLink> {
     /// the source that asked for it. See [`Self::poll_node_matches`].
     node_matches: Mutex<BTreeMap<SourceId, BTreeMap<String, String>>>,
     published: Mutex<Published>,
+    /// Whether the audio path has been released for device standby.
+    ///
+    /// A control daemon owns the device's power state; this is only the audio
+    /// half of it, so the sink can close and the codec can suspend.
+    suspended: Mutex<bool>,
+    /// What was active when suspended, so resume can restore it.
+    resume_source: Mutex<Option<SourceId>>,
     link: L,
     /// Ramp shape for every transition. Configurable per plugin only in
     /// duration, never in curve — see `DaemonConfig::crossfade_for`.
@@ -195,6 +219,8 @@ impl<L: PluginLink> DaemonState<L> {
             streams: Mutex::new(BTreeMap::new()),
             node_matches: Mutex::new(BTreeMap::new()),
             published: Mutex::new(Published::default()),
+            suspended: Mutex::new(false),
+            resume_source: Mutex::new(None),
             link,
             curve,
         }
@@ -409,8 +435,106 @@ impl<L: PluginLink> DaemonState<L> {
 
     pub async fn activate_source(&self, source_id: &str) -> Result<(), Denial> {
         let source = SourceId::new(source_id);
+        // A person selecting a source implicitly wakes the device: staying
+        // suspended would activate the source and then hold nothing.
+        *self.suspended.lock().await = false;
         let routing = { self.registry.lock().await.activate_by_user(&source) };
         self.carry_out(routing).await
+    }
+
+    /// Activate a source and load a specific item within it — how a preset is
+    /// invoked.
+    ///
+    /// The item id is opaque to the daemon and passed straight to the plugin.
+    /// Loading happens after activation, so the source owns the audio path by
+    /// the time it is told what to play.
+    pub async fn activate_source_item(&self, source_id: &str, item_id: &str) -> Result<(), Denial> {
+        self.activate_source(source_id).await?;
+
+        let source = SourceId::new(source_id);
+        let plugin = {
+            self.registry
+                .lock()
+                .await
+                .source(&source)
+                .map(|entry| entry.plugin.clone())
+        };
+        if let Some(plugin) = plugin {
+            let result = self.link.load(&plugin, &source, item_id).await;
+            log_link_error(result, "load", &source);
+        }
+        Ok(())
+    }
+
+    /// Whether the audio path is currently released.
+    pub async fn suspended(&self) -> bool {
+        *self.suspended.lock().await
+    }
+
+    /// Release the audio path entirely, for device standby.
+    ///
+    /// Fades everything out, deactivates it, and drops every link so the sink
+    /// can close and the codec can suspend. Distinct from `Stop`, which leaves
+    /// the source selected and linked — on a device whose amplifier powers
+    /// down in standby, an open sink keeps the DAC clock running and defeats
+    /// the point.
+    ///
+    /// Remembers what was active so [`Self::resume`] can put it back.
+    pub async fn suspend(&self) {
+        if *self.suspended.lock().await {
+            return;
+        }
+
+        let stopping = { self.registry.lock().await.deactivate_all() };
+        let previous = stopping.first().map(|(source, _)| source.clone());
+
+        let now = Instant::now();
+        for (source, _) in &stopping {
+            self.begin_stop(source, now).await;
+        }
+
+        *self.resume_source.lock().await = previous;
+        *self.suspended.lock().await = true;
+
+        {
+            let mut published = self.published.lock().await;
+            published.active_source = None;
+            published.status = PlaybackStatus::Stopped;
+            published.metadata = TrackMetadata::default();
+        }
+
+        tracing::info!(sources = stopping.len(), "suspended; audio path released");
+    }
+
+    /// Re-acquire the audio path, reactivating whatever was active when
+    /// suspended.
+    ///
+    /// The reactivation is `UserSelected`, because resuming is something a
+    /// person asked for — a source whose backend can be told to start should
+    /// be told to.
+    pub async fn resume(&self) {
+        if !*self.suspended.lock().await {
+            return;
+        }
+        *self.suspended.lock().await = false;
+
+        let previous = { self.resume_source.lock().await.take() };
+        let Some(source) = previous else {
+            tracing::info!("resumed; nothing was active to restore");
+            return;
+        };
+
+        // The source may have vanished while suspended — a phone that
+        // disconnected, a plugin that was restarted.
+        let known = { self.registry.lock().await.source(&source).is_some() };
+        if !known {
+            tracing::info!(%source, "resumed; the previously active source is gone");
+            return;
+        }
+
+        tracing::info!(%source, "resumed; restoring the previously active source");
+        let routing = { self.registry.lock().await.activate_by_user(&source) };
+        let _ = self.carry_out(routing).await;
     }
 
     pub async fn list_sources(&self) -> Vec<SourceDescriptor> {
@@ -784,6 +908,7 @@ mod tests {
         Next(PluginId, SourceId),
         Previous(PluginId, SourceId),
         Seek(PluginId, SourceId, u64),
+        Load(PluginId, SourceId, String),
         SetVolume(PluginId, SourceId, f32),
     }
 
@@ -851,6 +976,20 @@ mod tests {
             position_us: u64,
         ) -> Result<(), LinkError> {
             self.push(Event::Seek(plugin.clone(), source.clone(), position_us));
+            Ok(())
+        }
+
+        async fn load(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            item_id: &str,
+        ) -> Result<(), LinkError> {
+            self.push(Event::Load(
+                plugin.clone(),
+                source.clone(),
+                item_id.to_owned(),
+            ));
             Ok(())
         }
 
@@ -1072,6 +1211,152 @@ mod tests {
         async fn announce(&self, plugin: &str, source: &str, node: u32) {
             self.state.announce_node(plugin, source, node).await;
         }
+    }
+
+    // --- suspend / resume --------------------------------------------------
+    //
+    // Device standby. The power state itself belongs to whatever control
+    // daemon owns the amplifier and display; this is only the audio half, and
+    // it exists because `Stop` deliberately leaves the source selected and its
+    // node linked, which keeps the sink open and the DAC clock running.
+
+    #[tokio::test]
+    async fn suspend_releases_the_path_where_stop_does_not() {
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.announce("cast", "cast0", 1).await;
+
+        harness.state.control_stop().await;
+        assert_eq!(
+            harness.state.active_source().await,
+            Some(SourceId::new("cast0")),
+            "stop halts playback but keeps the source selected and linked"
+        );
+
+        harness.state.suspend().await;
+        assert!(harness.state.suspended().await);
+        assert_eq!(
+            harness.state.active_source().await,
+            None,
+            "suspend must release the path so the sink can close"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_restores_what_was_active_and_asks_it_to_play() {
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.announce("cast", "cast0", 1).await;
+        harness.state.suspend().await;
+
+        harness.state.resume().await;
+
+        assert!(!harness.state.suspended().await);
+        assert_eq!(
+            harness.state.active_source().await,
+            Some(SourceId::new("cast0"))
+        );
+        // Resuming is something a person asked for, so a backend that can be
+        // told to start is told to.
+        let activations: Vec<_> = harness
+            .link
+            .events()
+            .into_iter()
+            .filter(|e| matches!(e, Event::Activate(_, _, ActivationCause::UserSelected)))
+            .collect();
+        assert_eq!(activations.len(), 2, "once on select, once on resume");
+    }
+
+    #[tokio::test]
+    async fn resume_without_a_prior_suspend_does_nothing() {
+        let harness = Harness::new();
+        harness.state.resume().await;
+        assert!(!harness.state.suspended().await);
+        assert!(harness.link.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn suspending_twice_is_idempotent() {
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.state.suspend().await;
+        let after_first = harness.link.events().len();
+
+        harness.state.suspend().await;
+        assert_eq!(harness.link.events().len(), after_first);
+    }
+
+    #[tokio::test]
+    async fn resume_tolerates_the_source_having_vanished() {
+        // A phone that disconnected while the device was in standby.
+        let harness = Harness::new();
+        harness.state.activate_source("bt0").await.unwrap();
+        harness.state.suspend().await;
+        harness.state.unregister("bluetooth").await;
+
+        harness.state.resume().await;
+
+        assert!(!harness.state.suspended().await);
+        assert_eq!(harness.state.active_source().await, None);
+    }
+
+    #[tokio::test]
+    async fn selecting_a_source_while_suspended_wakes_the_audio_path() {
+        // Otherwise the source would activate and then hold nothing.
+        let harness = Harness::new();
+        harness.state.suspend().await;
+
+        harness.state.activate_source("cast0").await.unwrap();
+
+        assert!(!harness.state.suspended().await);
+        assert_eq!(
+            harness.state.active_source().await,
+            Some(SourceId::new("cast0"))
+        );
+    }
+
+    // --- presets -----------------------------------------------------------
+
+    #[tokio::test]
+    async fn activating_a_source_item_loads_after_it_owns_the_path() {
+        // How a preset resolves: the source must own the path before being
+        // told what to play, or the load lands on an inactive source.
+        let harness = Harness::new();
+        harness
+            .state
+            .activate_source_item("cast0", "cast:playlist:42")
+            .await
+            .unwrap();
+
+        let events = harness.link.events();
+        let activate = events
+            .iter()
+            .position(|e| matches!(e, Event::Activate(_, _, _)))
+            .expect("source must be activated");
+        let load = events
+            .iter()
+            .position(|e| matches!(e, Event::Load(_, _, _)))
+            .expect("item must be loaded");
+        assert!(
+            activate < load,
+            "load must follow activation, not precede it"
+        );
+
+        assert!(matches!(
+            &events[load],
+            Event::Load(_, source, item)
+                if source == &SourceId::new("cast0") && item == "cast:playlist:42"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_source_item_is_refused_without_loading() {
+        let harness = Harness::new();
+        assert_eq!(
+            harness.state.activate_source_item("nope", "anything").await,
+            Err(Denial::UnknownSource)
+        );
+        assert!(harness.link.events().is_empty());
     }
 
     // --- node matching -----------------------------------------------------
