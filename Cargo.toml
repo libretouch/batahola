@@ -1,0 +1,69 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "plugins/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/libretouch/batahola"
+
+[workspace.dependencies]
+# Internal crates
+batahola-core = { path = "crates/batahola-core" }
+batahola-ipc = { path = "crates/batahola-ipc" }
+# Backends are selected by the consumer, so no default is imposed here.
+batahola-audio = { path = "crates/batahola-audio", default-features = false }
+batahola-plugin = { path = "crates/batahola-plugin" }
+
+# Async runtime and IPC
+tokio = { version = "1.53", default-features = false }
+zbus = { version = "5.18", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false }
+async-trait = "0.1"
+
+# Serialisation and configuration
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.1"
+
+# Diagnostics
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Binaries
+clap = { version = "4.6", features = ["derive", "env"] }
+
+# Audio
+pipewire = "0.10"
+
+# Plugin-specific
+axum = "0.8"
+tokio-tungstenite = "0.30"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-tls", "stream"] }
+rumqttc = "0.25"
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+symphonia = "0.6"
+bitflags = { version = "2.13", features = ["serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+# The docs here are prose about PipeWire, D-Bus, and ALSA; backticking every
+# proper noun hurts more than it helps.
+doc_markdown = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
