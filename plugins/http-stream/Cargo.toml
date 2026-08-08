@@ -1,0 +1,42 @@
+[package]
+name = "batahola-plugin-http-stream"
+description = "Internet radio / HTTP streaming source plugin for Batahola"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "batahola-plugin-http_stream"
+path = "src/main.rs"
+
+[dependencies]
+batahola-core = { workspace = true }
+batahola-ipc = { workspace = true }
+batahola-plugin = { workspace = true }
+zbus = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+async-trait = { workspace = true }
+serde = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# The graph node this plugin owns: unlike aux/Bluetooth, there is no existing
+# PipeWire node to match by property, because the audio comes from a decoded
+# HTTP stream this process produces itself.
+pipewire = { workspace = true, features = ["v0_3_44"] }
+# `blocking` for a plain `Read`-based client on the dedicated decode thread —
+# see `decode.rs`. Feeding an async body into symphonia's synchronous
+# `MediaSource` trait would need a bridge no simpler than just being blocking.
+reqwest = { workspace = true, features = ["blocking"] }
+# Internet radio is overwhelmingly MP3 or AAC; neither is enabled by
+# symphonia's defaults (OGG/Vorbis/FLAC/WAV/PCM are, and stay on for the
+# stations that use them).
+symphonia = { workspace = true, features = ["mp3", "aac", "isomp4"] }
+
+[dev-dependencies]
+toml = { workspace = true }
+
+[lints]
+workspace = true

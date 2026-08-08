@@ -133,7 +133,7 @@ parses.
 
 ## Status
 
-241 tests, clippy clean at pedantic level across every feature combination.
+313 tests, clippy clean at pedantic level across every feature combination.
 
 **Working, unit-tested, not yet run on hardware:**
 
@@ -146,6 +146,7 @@ parses.
 | PipeWire backend | node registry, per-channel linking, gain, match resolution |
 | Bluetooth A2DP plugin | discovery, AVRCP transport, metadata |
 | Aux plugin | selectable source + level-based activation |
+| HTTP streaming plugin | internet radio catalogue, HTTP fetch + decode, own PipeWire node |
 | HTTP control surface | REST + embedded web UI; verified with the daemon down |
 
 **Known gaps** — see [docs/plans/README.md](docs/plans/README.md) for the
@@ -163,9 +164,10 @@ acceptance checklist that closes them:
 - `Control1.Stop` forwards to the plugin but leaves the source selected and
   its node linked. That is deliberate — `Control1.Suspend` is the verb that
   releases the audio path so the sink can close for standby.
-- Browsing is proxied but nothing ships a catalogue yet: no source in the tree
-  declares `BROWSE`, so `Control1.Browse` and the web UI's browse affordance
-  are exercised only by tests.
+- The HTTP streaming plugin's stations are the one shipped catalogue; it has
+  not been run against a real Icecast/Shoutcast stream, so the symphonia
+  probe-and-decode path is compiled and linted but unexercised, same caveat
+  as the device-facing plugins above.
 - The Bluetooth plugin predates `SourceHandler::started` and still uses a
   second bus connection for outbound calls. It works; collapsing it onto the
   hook is worthwhile cleanup.

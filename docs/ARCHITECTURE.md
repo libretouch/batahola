@@ -185,14 +185,14 @@ handshake produces silence — much harder to diagnose than a refusal to start.
 
 ## Status
 
-312 tests, clippy clean at pedantic level.
+313 tests, clippy clean at pedantic level.
 
 Complete and tested: the domain model, wire protocol (1.2), resampling policy,
 routing policy, crossfades, configuration with third-party drop-in merging, the
 null backend, the daemon's `Daemon1`/`Control1` service with grant execution
 and fade driving, the PipeWire backend (registry, per-channel linking, gain
-PODs, match resolution), and three plugins — Bluetooth A2DP, aux, and an HTTP
-control surface.
+PODs, match resolution), and four plugins — Bluetooth A2DP, aux, HTTP
+streaming (internet radio), and an HTTP control surface.
 
 Not verified: anything touching real hardware. See the known gaps in
 [../README.md](../README.md).

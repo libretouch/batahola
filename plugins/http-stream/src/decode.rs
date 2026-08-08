@@ -1,0 +1,344 @@
+//! Fetches a station's HTTP stream and decodes it onto the shared PCM ring
+//! a [`crate::playback::PlaybackNode`] drains from.
+//!
+//! Runs on its own OS thread, not async: symphonia's `MediaSource` is a
+//! synchronous `Read + Seek`-shaped trait, and bridging that onto an async
+//! HTTP body would need a runtime bridge no simpler than just blocking. See
+//! `plugins/aux/src/capture.rs` for the same call made about PipeWire.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use batahola_core::Error;
+use symphonia::core::{
+    codecs::{
+        CodecParameters,
+        audio::{AudioDecoder, AudioDecoderOptions},
+    },
+    errors::Error as SymphoniaError,
+    formats::{FormatOptions, FormatReader, TrackType, probe::Hint},
+    io::{MediaSourceStream, MediaSourceStreamOptions, ReadOnlySource},
+    meta::MetadataOptions,
+};
+
+use crate::ring::{self, Samples};
+
+/// The station's actual encoding, learned from its first decoded packet —
+/// see `descriptor.rs` for why the registered format is only a placeholder
+/// until this is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Format {
+    pub rate: u32,
+    /// Always 1 or 2: [`batahola_core::audio::ChannelLayout`] has no richer
+    /// layout, so anything wider is downmixed — see [`downmix`].
+    pub channels: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodeSettings {
+    pub connect_timeout: Duration,
+    pub reconnect_delay: Duration,
+    pub max_reconnect_delay: Duration,
+    pub user_agent: String,
+    pub buffer_ms: u32,
+}
+
+/// Spawn the fetch-and-decode thread for `url`.
+///
+/// `format_tx` receives exactly one message: the station's format once the
+/// first packet decodes, or the error from the *first* connection attempt.
+/// A drop mid-playback is not reported this way — see the module-level
+/// reconnect behaviour below — because by then the caller has already moved
+/// on to serving audio and has nothing sensible to do with a second error on
+/// the same channel.
+pub fn spawn(
+    url: String,
+    settings: DecodeSettings,
+    ring: Samples,
+    stop: Arc<AtomicBool>,
+    format_tx: tokio::sync::oneshot::Sender<Result<Format, Error>>,
+) -> thread::JoinHandle<()> {
+    thread::Builder::new()
+        .name("http-stream-decode".into())
+        .spawn(move || run(&url, &settings, &ring, &stop, format_tx))
+        .expect("failed to spawn the decode thread")
+}
+
+fn run(
+    url: &str,
+    settings: &DecodeSettings,
+    ring: &Samples,
+    stop: &AtomicBool,
+    format_tx: tokio::sync::oneshot::Sender<Result<Format, Error>>,
+) {
+    let mut format_tx = Some(format_tx);
+    let mut attempt = 0u32;
+
+    while !stop.load(Ordering::Relaxed) {
+        match connect_and_probe(url, settings) {
+            Ok(mut session) => {
+                attempt = 0;
+                let capacity = ring::capacity(
+                    settings.buffer_ms,
+                    session.format.rate,
+                    session.format.channels,
+                );
+
+                ring::push_blocking(ring, &session.first_samples, capacity, stop);
+                if let Some(tx) = format_tx.take() {
+                    let _ = tx.send(Ok(session.format));
+                }
+
+                decode_loop(&mut session, ring, capacity, stop);
+            }
+            Err(err) => {
+                if let Some(tx) = format_tx.take() {
+                    // The station never played at all; the caller is still
+                    // waiting on this and can surface the failure instead of
+                    // this thread retrying silently forever against a URL
+                    // that may simply be wrong.
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+                tracing::warn!(%url, %err, ?attempt, "http-stream reconnect failed");
+            }
+        }
+
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let delay = backoff(
+            attempt,
+            settings.reconnect_delay,
+            settings.max_reconnect_delay,
+        );
+        attempt = attempt.saturating_add(1);
+        sleep_cancellable(delay, stop);
+    }
+}
+
+/// Delay before reconnect attempt `attempt`, counting from zero. Mirrors
+/// [`batahola_plugin::PluginConfig::backoff`], which this cannot reuse
+/// directly: that backs off daemon registration, this backs off a station's
+/// HTTP connection, and the two have no reason to share a call site.
+#[must_use]
+fn backoff(attempt: u32, base: Duration, max: Duration) -> Duration {
+    let scaled = base.saturating_mul(1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX));
+    scaled.min(max)
+}
+
+fn sleep_cancellable(delay: Duration, stop: &AtomicBool) {
+    let poll_interval = Duration::from_millis(50);
+    let mut waited = Duration::ZERO;
+    while waited < delay && !stop.load(Ordering::Relaxed) {
+        let remaining = delay.saturating_sub(waited);
+        let this_step = poll_interval.min(remaining);
+        thread::sleep(this_step);
+        waited += this_step;
+    }
+}
+
+struct Session {
+    reader: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    track_id: u32,
+    format: Format,
+    /// The samples decoded while probing for `format`, not yet delivered.
+    first_samples: Vec<f32>,
+}
+
+fn connect_and_probe(url: &str, settings: &DecodeSettings) -> Result<Session, Error> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(settings.connect_timeout)
+        .user_agent(settings.user_agent.clone())
+        .build()
+        .map_err(|err| Error::Audio(format!("building the HTTP client: {err}")))?;
+
+    let response = client
+        .get(url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|err| Error::Audio(format!("connecting to {url}: {err}")))?;
+
+    let mss = MediaSourceStream::new(
+        Box::new(ReadOnlySource::new(response)),
+        MediaSourceStreamOptions::default(),
+    );
+
+    let mut reader = symphonia::default::get_probe()
+        .probe(
+            &Hint::new(),
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|err| Error::Audio(format!("probing {url}: {err}")))?;
+
+    let track = reader
+        .first_track_known_codec(TrackType::Audio)
+        .ok_or_else(|| Error::Audio(format!("{url}: no decodable audio track")))?;
+    let track_id = track.id;
+    let Some(CodecParameters::Audio(audio_params)) = track.codec_params.clone() else {
+        return Err(Error::Audio(format!(
+            "{url}: track has no audio codec parameters"
+        )));
+    };
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+        .map_err(|err| Error::Audio(format!("no decoder for {url}: {err}")))?;
+
+    // Some containers (MP3 chief among them) do not reliably report the
+    // sample rate in-band ahead of the data, so the format is learned from
+    // the first successfully decoded packet rather than from codec_params.
+    loop {
+        let packet = reader
+            .next_packet()
+            .map_err(|err| Error::Audio(format!("reading {url}: {err}")))?
+            .ok_or_else(|| Error::Audio(format!("{url}: stream ended before any audio decoded")))?;
+        if packet.track_id != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(audio_buf) => {
+                let spec = audio_buf.spec().clone();
+                let format = Format {
+                    rate: spec.rate(),
+                    channels: output_channels(spec.channels().count()),
+                };
+                let mut interleaved = Vec::new();
+                audio_buf.copy_to_vec_interleaved(&mut interleaved);
+                let first_samples = downmix(&interleaved, spec.channels().count(), format.channels);
+                return Ok(Session {
+                    reader,
+                    decoder,
+                    track_id,
+                    format,
+                    first_samples,
+                });
+            }
+            // A single corrupt packet is not fatal for a live stream; try
+            // the next one rather than aborting the whole connection.
+            Err(SymphoniaError::DecodeError(_)) => {}
+            Err(err) => return Err(Error::Audio(format!("decoding {url}: {err}"))),
+        }
+    }
+}
+
+/// Decode packets until the stream ends, errors, or `stop` is set, pushing
+/// each onto `ring`.
+fn decode_loop(session: &mut Session, ring: &Samples, capacity: usize, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        // EOF or a transport error ends this attempt; the caller reconnects.
+        let Ok(Some(packet)) = session.reader.next_packet() else {
+            return;
+        };
+        if packet.track_id != session.track_id {
+            continue;
+        }
+        match session.decoder.decode(&packet) {
+            Ok(audio_buf) => {
+                let channels = audio_buf.spec().channels().count();
+                let mut interleaved = Vec::new();
+                audio_buf.copy_to_vec_interleaved(&mut interleaved);
+                let samples = downmix(&interleaved, channels, session.format.channels);
+                ring::push_blocking(ring, &samples, capacity, stop);
+            }
+            // A single corrupt packet is not fatal for a live stream.
+            Err(SymphoniaError::DecodeError(_)) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// [`batahola_core::audio::ChannelLayout`] only has room for mono and
+/// stereo, so anything wider must be downmixed before it ever reaches the
+/// ring — internet radio essentially never streams more than stereo, but
+/// this keeps a malformed or unusual station from producing an interleaving
+/// mismatch instead of just sounding wrong.
+#[must_use]
+fn output_channels(input_channels: usize) -> u16 {
+    if input_channels <= 1 { 1 } else { 2 }
+}
+
+/// Reinterleave `samples` (which has `input_channels` per frame) down to
+/// `output_channels` per frame.
+#[must_use]
+fn downmix(samples: &[f32], input_channels: usize, output_channels: u16) -> Vec<f32> {
+    if input_channels == usize::from(output_channels) || input_channels == 0 {
+        return samples.to_vec();
+    }
+    match output_channels {
+        // A frame is at most a handful of channels, so `len` fits an f32
+        // exactly; this is an average, not a value ever read back as a count.
+        1 => samples
+            .chunks(input_channels)
+            .map(|frame| {
+                let count = f32::from(u16::try_from(frame.len()).unwrap_or(u16::MAX));
+                frame.iter().sum::<f32>() / count
+            })
+            .collect(),
+        _ => samples
+            .chunks(input_channels)
+            .flat_map(|frame| {
+                let left = frame.first().copied().unwrap_or(0.0);
+                let right = frame.get(1).copied().unwrap_or(left);
+                [left, right]
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_channels_clamps_to_mono_or_stereo() {
+        assert_eq!(output_channels(1), 1);
+        assert_eq!(output_channels(2), 2);
+        assert_eq!(output_channels(6), 2);
+    }
+
+    #[test]
+    fn downmix_is_a_passthrough_when_channels_already_match() {
+        assert_eq!(
+            downmix(&[1.0, 2.0, 3.0, 4.0], 2, 2),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn downmix_stereo_to_mono_averages_each_frame() {
+        assert_eq!(downmix(&[1.0, 3.0, 2.0, 2.0], 2, 1), vec![2.0, 2.0]);
+    }
+
+    #[test]
+    fn downmix_mono_to_stereo_duplicates_the_channel() {
+        assert_eq!(downmix(&[1.0, 2.0], 1, 2), vec![1.0, 1.0, 2.0, 2.0]);
+    }
+
+    #[test]
+    fn downmix_surround_to_stereo_keeps_the_first_two_channels() {
+        // 4-channel frames [L, R, Ls, Rs]; only L/R survive.
+        assert_eq!(
+            downmix(&[1.0, 2.0, 9.0, 9.0, 3.0, 4.0, 9.0, 9.0], 4, 2),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn backoff_doubles_then_saturates() {
+        let base = Duration::from_millis(500);
+        let max = Duration::from_secs(30);
+        assert_eq!(backoff(0, base, max), base);
+        assert_eq!(backoff(1, base, max), Duration::from_secs(1));
+        assert_eq!(backoff(2, base, max), Duration::from_secs(2));
+        assert_eq!(backoff(60, base, max), max);
+    }
+}

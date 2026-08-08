@@ -1,0 +1,44 @@
+# Settings for the internet radio / HTTP streaming plugin.
+# Installs to /etc/batahola/plugins.d/http_stream.toml.
+#
+# The daemon never parses this file — the plugin reads it via
+# `PluginConfig::load_settings`. A missing file yields working defaults: no
+# stations, so the source registers but has nothing to play until one is
+# added here.
+
+display_name = "Internet Radio"
+
+# Target latency between the decode thread and the PipeWire callback pulling
+# from it. Higher rides out network jitter better; lower gets audio moving
+# sooner after a station is chosen.
+buffer_ms = 2000
+
+# How long to wait for the initial HTTP connection to a station before
+# giving up.
+connect_timeout_ms = 5000
+
+# A station's stream dropping mid-playback is normal on the open internet,
+# not a failure: this plugin reconnects with the same backoff shape the
+# plugin SDK itself uses against the daemon, doubling from the first delay
+# up to the second, indefinitely, for as long as the source stays active.
+reconnect_delay_ms = 500
+max_reconnect_delay_ms = 30000
+
+# Sent as the `User-Agent` header. Some Icecast/Shoutcast servers block or
+# deprioritise requests carrying a generic library default.
+user_agent = "Batahola/0.1"
+
+# Every entry here is one item in this source's catalogue (`Source1.Browse`
+# lists them; `Source1.Load` selects one by `id`) rather than a source of its
+# own — a station list is not a list of sources, see docs/ARCHITECTURE.md.
+[[stations]]
+id = "example1"
+name = "Example FM"
+url = "https://example.invalid/stream1.mp3"
+genre = "Talk"
+
+[[stations]]
+id = "example2"
+name = "Example Jazz"
+url = "https://example.invalid/stream2.aac"
+genre = "Jazz"
