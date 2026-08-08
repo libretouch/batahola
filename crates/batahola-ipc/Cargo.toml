@@ -1,0 +1,17 @@
+[package]
+name = "batahola-ipc"
+description = "D-Bus protocol definition for the Batahola daemon/plugin boundary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+batahola-core = { workspace = true }
+zbus = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

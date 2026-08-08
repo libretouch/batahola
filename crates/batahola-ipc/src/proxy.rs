@@ -1,0 +1,223 @@
+//! Typed client proxies for each interface.
+//!
+//! The server side of these interfaces lives in `batahola-plugin` (for
+//! `Source1`) and `batahola-daemon` (for `Daemon1` and `Control1`).
+
+use zbus::proxy;
+
+use crate::{
+    metadata::MetadataMap,
+    names::{
+        CONTROL_INTERFACE, DAEMON_BUS_NAME, DAEMON_INTERFACE, DAEMON_OBJECT_PATH,
+        PLUGIN_OBJECT_PATH, SOURCE_INTERFACE,
+    },
+    wire::{ProtocolVersion, RegistrationReply, SourceDescriptor},
+};
+
+/// Plugin lifecycle, exported by the daemon and called by plugins.
+#[proxy(
+    interface = "org.batahola.Daemon1",
+    default_service = "org.batahola.Daemon",
+    default_path = "/org/batahola/Daemon"
+)]
+pub trait Daemon {
+    /// Announce this plugin and its sources.
+    ///
+    /// The daemon replies with the negotiated sink rate; a plugin that can
+    /// produce that rate natively should reconfigure and avoid resampling
+    /// twice. Fails if the protocol major version does not match.
+    fn register(
+        &self,
+        plugin_id: &str,
+        version: ProtocolVersion,
+        role: u8,
+        sources: &[SourceDescriptor],
+    ) -> zbus::Result<RegistrationReply>;
+
+    /// Withdraw the plugin and all its sources.
+    ///
+    /// Not strictly required — the daemon also watches `NameOwnerChanged` and
+    /// reaps plugins that exit — but a clean unregister avoids the timeout.
+    fn unregister(&self, plugin_id: &str) -> zbus::Result<()>;
+
+    /// Replace the plugin's advertised source list.
+    ///
+    /// Used by discovery-driven plugins: UPnP servers appearing on the LAN,
+    /// Bluetooth devices pairing and unpairing.
+    fn update_sources(&self, plugin_id: &str, sources: &[SourceDescriptor]) -> zbus::Result<()>;
+
+    /// Report the PipeWire node the plugin has created for a source.
+    ///
+    /// This is the audio handshake: no PCM crosses D-Bus, only the node id the
+    /// daemon needs in order to link the plugin's output into the graph.
+    fn announce_node(&self, plugin_id: &str, source_id: &str, node_id: u32) -> zbus::Result<()>;
+
+    /// Report the node for a source by *property match* rather than by id.
+    ///
+    /// Some sources are carried by a node the plugin did not create and whose
+    /// id it therefore cannot know: BlueZ produces the A2DP node through
+    /// PipeWire's bluez5 module, and an ALSA capture device is exposed by the
+    /// session manager. The plugin names the node by properties it does know —
+    /// `{"api.bluez5.address": "AA:BB:CC:DD:EE:FF"}` — and the daemon, which
+    /// already holds the only PipeWire connection, resolves it.
+    ///
+    /// All supplied properties must match. The daemon keeps the match
+    /// registered, so a node that appears later, or reappears after a
+    /// reconnect, is picked up without the plugin re-announcing.
+    ///
+    /// Since protocol 1.1.
+    fn announce_node_match(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        properties: std::collections::HashMap<String, String>,
+    ) -> zbus::Result<()>;
+
+    /// Push new metadata for a source, whether or not it is active.
+    fn report_metadata(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        metadata: MetadataMap,
+    ) -> zbus::Result<()>;
+
+    /// Report a transport state change the daemon did not initiate.
+    ///
+    /// Only meaningful for `REMOTE_DRIVEN` sources, where a phone may start
+    /// playback without asking us first.
+    fn report_status(&self, plugin_id: &str, source_id: &str, status: u8) -> zbus::Result<()>;
+
+    /// Request that this source be made active, e.g. a phone connecting over
+    /// Bluetooth. The daemon applies its own arbitration policy and may refuse.
+    fn request_activation(&self, plugin_id: &str, source_id: &str) -> zbus::Result<bool>;
+}
+
+/// Transport control, exported by the daemon and called by control surfaces.
+#[proxy(
+    interface = "org.batahola.Control1",
+    default_service = "org.batahola.Daemon",
+    default_path = "/org/batahola/Daemon"
+)]
+pub trait Control {
+    fn play(&self) -> zbus::Result<()>;
+    fn pause(&self) -> zbus::Result<()>;
+    fn stop(&self) -> zbus::Result<()>;
+    fn next(&self) -> zbus::Result<()>;
+    fn previous(&self) -> zbus::Result<()>;
+
+    /// Seek to an absolute offset in microseconds.
+    fn seek(&self, position_us: u64) -> zbus::Result<()>;
+
+    /// Make a source active, tearing down whatever held the graph before.
+    fn activate_source(&self, source_id: &str) -> zbus::Result<()>;
+
+    /// All sources currently offered, across every registered plugin.
+    fn list_sources(&self) -> zbus::Result<Vec<SourceDescriptor>>;
+
+    /// Linear volume in `0.0..=1.0`.
+    #[zbus(property)]
+    fn volume(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn set_volume(&self, volume: f64) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn muted(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_muted(&self, muted: bool) -> zbus::Result<()>;
+
+    /// Current transport status; see `batahola_core::PlaybackStatus`.
+    #[zbus(property)]
+    fn status(&self) -> zbus::Result<u8>;
+
+    #[zbus(property)]
+    fn active_source(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn metadata(&self) -> zbus::Result<MetadataMap>;
+
+    /// Emitted whenever the set of available sources changes.
+    #[zbus(signal)]
+    fn sources_changed(&self, sources: Vec<SourceDescriptor>) -> zbus::Result<()>;
+
+    /// Emitted on every position update while playing.
+    ///
+    /// Position is deliberately *not* a property: it changes continuously, and
+    /// `PropertiesChanged` traffic at that rate is wasteful. Control surfaces
+    /// should interpolate between these and treat them as resynchronisation
+    /// points, exactly as MPRIS clients do.
+    #[zbus(signal)]
+    fn position_changed(&self, position_us: u64) -> zbus::Result<()>;
+}
+
+/// Playback control, exported by source plugins and called by the daemon.
+#[proxy(
+    interface = "org.batahola.Source1",
+    default_path = "/org/batahola/Plugin"
+)]
+pub trait Source {
+    /// Take ownership of the audio path and start producing samples.
+    ///
+    /// The plugin creates its PipeWire node here and reports it via
+    /// [`DaemonProxy::announce_node`].
+    ///
+    /// `cause` is [`ActivationCause::as_u8`]. When it is `UserSelected`, a
+    /// person asked for this source and the plugin should tell its backend to
+    /// start playing if it can — press play over AVRCP, resume the Connect
+    /// session. When it is `PluginInitiated`, the plugin is already playing
+    /// and must not be sent a redundant play command.
+    ///
+    /// [`ActivationCause::as_u8`]: batahola_core::ActivationCause::as_u8
+    fn activate(&self, source_id: &str, cause: u8) -> zbus::Result<()>;
+
+    /// Release the audio path. The plugin must tear down its PipeWire node.
+    fn deactivate(&self, source_id: &str) -> zbus::Result<()>;
+
+    fn play(&self, source_id: &str) -> zbus::Result<()>;
+    fn pause(&self, source_id: &str) -> zbus::Result<()>;
+    fn stop(&self, source_id: &str) -> zbus::Result<()>;
+    fn next(&self, source_id: &str) -> zbus::Result<()>;
+    fn previous(&self, source_id: &str) -> zbus::Result<()>;
+    fn seek(&self, source_id: &str, position_us: u64) -> zbus::Result<()>;
+
+    /// Load a specific item, addressed by an id from `browse` or `search`.
+    fn load(&self, source_id: &str, track_id: &str) -> zbus::Result<()>;
+
+    /// List the children of a container; empty `path` means the root.
+    fn browse(&self, source_id: &str, path: &str) -> zbus::Result<Vec<MetadataMap>>;
+
+    fn search(&self, source_id: &str, query: &str, limit: u32) -> zbus::Result<Vec<MetadataMap>>;
+
+    /// Apply volume at the source. Only called when the source advertised
+    /// `OWN_VOLUME`, so that the graph does not attenuate a second time.
+    fn set_volume(&self, source_id: &str, volume: f64) -> zbus::Result<()>;
+
+    /// Current position in microseconds.
+    fn position(&self, source_id: &str) -> zbus::Result<u64>;
+}
+
+/// Compile-time assertion that the proxy attributes and the name constants
+/// have not drifted apart. The `proxy` macro needs string literals, so the
+/// constants cannot be used directly in the attributes above.
+const _: () = {
+    assert!(matches!(DAEMON_BUS_NAME.as_bytes(), b"org.batahola.Daemon"));
+    assert!(matches!(
+        DAEMON_OBJECT_PATH.as_bytes(),
+        b"/org/batahola/Daemon"
+    ));
+    assert!(matches!(
+        PLUGIN_OBJECT_PATH.as_bytes(),
+        b"/org/batahola/Plugin"
+    ));
+    assert!(matches!(
+        DAEMON_INTERFACE.as_bytes(),
+        b"org.batahola.Daemon1"
+    ));
+    assert!(matches!(
+        CONTROL_INTERFACE.as_bytes(),
+        b"org.batahola.Control1"
+    ));
+    assert!(matches!(
+        SOURCE_INTERFACE.as_bytes(),
+        b"org.batahola.Source1"
+    ));
+};
