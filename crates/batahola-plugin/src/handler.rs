@@ -88,10 +88,33 @@ pub trait SourceHandler: std::fmt::Debug + Send + Sync {
         Err(unsupported(source, "load"))
     }
 
+    /// List the children of a container; empty `path` means the root.
+    ///
+    /// This is how a source with many playable items — internet radio, a UPnP
+    /// server, a file library — offers them without registering each as its
+    /// own source. The source list is what arbitration switches between, and
+    /// putting two hundred stations in it would make it unusable.
+    ///
+    /// Set `container_path` on any entry the caller can descend into, and
+    /// `id` on anything playable; an entry may carry both. Without a
+    /// `container_path` a control surface has no way to walk deeper, because
+    /// nothing else in the returned metadata names a path.
+    ///
+    /// Declare `SourceCapabilities::BROWSE` if this is implemented — control
+    /// surfaces hide the affordance without it, so an undeclared
+    /// implementation is unreachable in practice.
+    ///
+    /// Called for a source whether or not it is active: browsing is how a
+    /// source gets chosen, so it must not assume it owns the audio path, and
+    /// must not start playback.
     async fn browse(&self, source: &SourceId, _path: &str) -> Result<Vec<TrackMetadata>> {
         Err(unsupported(source, "browse"))
     }
 
+    /// Search the source's catalogue, returning at most `limit` items.
+    ///
+    /// Results follow the same rules as [`Self::browse`], and may mix
+    /// containers with playable items. Requires `SourceCapabilities::SEARCH`.
     async fn search(
         &self,
         source: &SourceId,

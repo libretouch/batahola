@@ -13,7 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use batahola_audio::AudioBackend;
-use batahola_core::{ActivationCause, PlaybackStatus, PluginId, SourceId, Volume};
+use batahola_core::{ActivationCause, PlaybackStatus, PluginId, SourceId, TrackMetadata, Volume};
 use batahola_ipc::{
     DAEMON_BUS_NAME, DAEMON_OBJECT_PATH, DEFAULT_BUS_ADDRESS_ENV, SourceDescriptor,
     metadata::{self, MetadataMap},
@@ -27,7 +27,7 @@ use crate::{
     config::DaemonConfig,
     fade,
     registry::{Denial, Registry},
-    state::{DaemonState, LinkError, PluginLink, Published, RegisterError},
+    state::{CatalogueError, DaemonState, LinkError, PluginLink, Published, RegisterError},
 };
 
 /// The production [`PluginLink`]: one `Source1` proxy per call, built fresh
@@ -146,6 +146,37 @@ impl PluginLink for BusPluginLink {
             .map_err(to_link_error)
     }
 
+    async fn browse(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+    ) -> Result<Vec<TrackMetadata>, LinkError> {
+        let items = self
+            .proxy(plugin)
+            .await?
+            .browse(source.as_str(), path)
+            .await
+            .map_err(to_link_error)?;
+        Ok(items.iter().map(metadata::decode).collect())
+    }
+
+    async fn search(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<TrackMetadata>, LinkError> {
+        let items = self
+            .proxy(plugin)
+            .await?
+            .search(source.as_str(), query, limit)
+            .await
+            .map_err(to_link_error)?;
+        Ok(items.iter().map(metadata::decode).collect())
+    }
+
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -200,6 +231,18 @@ fn register_to_fdo(err: RegisterError) -> zbus::fdo::Error {
         RegisterError::ProtocolMismatch => "protocol major version mismatch",
     };
     zbus::fdo::Error::NotSupported(message.to_owned())
+}
+
+fn catalogue_to_fdo(err: CatalogueError) -> zbus::fdo::Error {
+    match err {
+        CatalogueError::UnknownSource => {
+            zbus::fdo::Error::UnknownObject("no such source".to_owned())
+        }
+        // Passed through rather than flattened: the plugin's own message is
+        // the only signal a control surface gets about *why* — unsupported,
+        // offline, or a bad path.
+        CatalogueError::Link(err) => zbus::fdo::Error::Failed(err.to_string()),
+    }
 }
 
 fn denial_to_fdo(denial: Denial) -> zbus::fdo::Error {
@@ -439,6 +482,33 @@ impl ControlService {
 
     async fn list_sources(&self) -> Vec<SourceDescriptor> {
         self.0.daemon.list_sources().await
+    }
+
+    // Catalogue queries. No `publish_changes` and no activation announcement:
+    // unlike every verb above, these change nothing and take no audio path.
+    async fn browse(&self, source_id: &str, path: &str) -> zbus::fdo::Result<Vec<MetadataMap>> {
+        let items = self
+            .0
+            .daemon
+            .browse(source_id, path)
+            .await
+            .map_err(catalogue_to_fdo)?;
+        Ok(items.iter().map(metadata::encode).collect())
+    }
+
+    async fn search(
+        &self,
+        source_id: &str,
+        query: &str,
+        limit: u32,
+    ) -> zbus::fdo::Result<Vec<MetadataMap>> {
+        let items = self
+            .0
+            .daemon
+            .search(source_id, query, limit)
+            .await
+            .map_err(catalogue_to_fdo)?;
+        Ok(items.iter().map(metadata::encode).collect())
     }
 
     #[zbus(property)]

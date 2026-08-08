@@ -150,6 +150,31 @@ pub trait Control {
     /// All sources currently offered, across every registered plugin.
     fn list_sources(&self) -> zbus::Result<Vec<SourceDescriptor>>;
 
+    /// List the children of a container within a source; empty `path` means
+    /// the root.
+    ///
+    /// Unlike the transport verbs, this names the source explicitly rather
+    /// than acting on the active one. Choosing a station while something else
+    /// is still playing is the normal case — a browser that could only see the
+    /// active source would force the user to interrupt playback in order to
+    /// look at a list.
+    ///
+    /// Proxied straight to `Source1.Browse`; the daemon does not cache or
+    /// interpret the result. Fails with `UnknownObject` for an unknown source,
+    /// and passes the plugin's own error through otherwise — notably
+    /// `NotSupported` for a source that never declared
+    /// `SourceCapabilities::BROWSE`.
+    ///
+    /// Since protocol 1.2.
+    fn browse(&self, source_id: &str, path: &str) -> zbus::Result<Vec<MetadataMap>>;
+
+    /// Search within a source, capped at `limit` results.
+    ///
+    /// Names the source explicitly, for the same reason as [`Self::browse`].
+    ///
+    /// Since protocol 1.2.
+    fn search(&self, source_id: &str, query: &str, limit: u32) -> zbus::Result<Vec<MetadataMap>>;
+
     /// Linear volume in `0.0..=1.0`.
     #[zbus(property)]
     fn volume(&self) -> zbus::Result<f64>;

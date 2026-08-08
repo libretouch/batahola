@@ -65,6 +65,24 @@ pub trait PluginLink: std::fmt::Debug + Send + Sync {
         source: &SourceId,
         item_id: &str,
     ) -> Result<(), LinkError>;
+    /// List a container within a source's catalogue.
+    ///
+    /// Unlike every method above, the result is returned to the caller rather
+    /// than logged and dropped: a control surface must be able to tell an
+    /// empty container apart from a failed listing.
+    async fn browse(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+    ) -> Result<Vec<TrackMetadata>, LinkError>;
+    async fn search(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<TrackMetadata>, LinkError>;
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -126,6 +144,25 @@ impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
         (**self).load(plugin, source, item_id).await
     }
 
+    async fn browse(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+    ) -> Result<Vec<TrackMetadata>, LinkError> {
+        (**self).browse(plugin, source, path).await
+    }
+
+    async fn search(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<TrackMetadata>, LinkError> {
+        (**self).search(plugin, source, query, limit).await
+    }
+
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -138,9 +175,26 @@ impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
 
 /// A failed call into a plugin. Always logged and swallowed — a plugin that
 /// does not answer must not wedge the daemon.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct LinkError(pub String);
+
+/// Why a catalogue query failed.
+///
+/// Distinct from [`Denial`], which is about arbitration: browsing takes no
+/// audio path and is never refused by routing policy. The two cases are
+/// separated because they mean different things to a control surface — one is
+/// a stale source list, the other a plugin that could not answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CatalogueError {
+    #[error("no such source")]
+    UnknownSource,
+    /// The plugin was reached but refused or failed. Carries its message,
+    /// which is the only place a `NotSupported` from a source that never
+    /// declared `BROWSE` survives.
+    #[error("{0}")]
+    Link(LinkError),
+}
 
 /// Why `Register` was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -541,6 +595,55 @@ impl<L: PluginLink> DaemonState<L> {
         self.registry.lock().await.descriptors()
     }
 
+    /// List a container within a source's catalogue.
+    ///
+    /// Takes an explicit source rather than acting on the active one, because
+    /// browsing is how a source gets chosen: requiring it to be active first
+    /// would mean interrupting playback to look at a list. It also touches no
+    /// routing state at all — no grant, no fade, no node.
+    pub async fn browse(
+        &self,
+        source_id: &str,
+        path: &str,
+    ) -> Result<Vec<TrackMetadata>, CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        self.link
+            .browse(&plugin, &source, path)
+            .await
+            .map_err(CatalogueError::Link)
+    }
+
+    /// Search within a source, capped at `limit` results.
+    pub async fn search(
+        &self,
+        source_id: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<TrackMetadata>, CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        self.link
+            .search(&plugin, &source, query, limit)
+            .await
+            .map_err(CatalogueError::Link)
+    }
+
+    /// Resolve a source id to the plugin that owns it, releasing the registry
+    /// lock before the caller makes its outbound call — see the module note on
+    /// why no lock may be held across a [`PluginLink`] await.
+    async fn owner_of(&self, source_id: &str) -> Result<(PluginId, SourceId), CatalogueError> {
+        let source = SourceId::new(source_id);
+        let plugin = {
+            self.registry
+                .lock()
+                .await
+                .source(&source)
+                .map(|entry| entry.plugin.clone())
+        };
+        plugin
+            .map(|plugin| (plugin, source))
+            .ok_or(CatalogueError::UnknownSource)
+    }
+
     pub async fn control_play(&self) {
         if let Some((plugin, source)) = self.active_plugin_and_source().await {
             log_link_error(self.link.play(&plugin, &source).await, "play", &source);
@@ -909,12 +1012,18 @@ mod tests {
         Previous(PluginId, SourceId),
         Seek(PluginId, SourceId, u64),
         Load(PluginId, SourceId, String),
+        Browse(PluginId, SourceId, String),
+        Search(PluginId, SourceId, String, u32),
         SetVolume(PluginId, SourceId, f32),
     }
 
     #[derive(Debug, Default)]
     struct FakeLink {
         events: StdMutex<Vec<Event>>,
+        /// What `browse`/`search` return. `None` makes them fail, standing in
+        /// for a plugin that does not support browsing or could not reach its
+        /// backend.
+        catalogue: Option<Vec<TrackMetadata>>,
     }
 
     impl FakeLink {
@@ -991,6 +1100,40 @@ mod tests {
                 item_id.to_owned(),
             ));
             Ok(())
+        }
+
+        async fn browse(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            path: &str,
+        ) -> Result<Vec<TrackMetadata>, LinkError> {
+            self.push(Event::Browse(
+                plugin.clone(),
+                source.clone(),
+                path.to_owned(),
+            ));
+            self.catalogue
+                .clone()
+                .ok_or_else(|| LinkError("browse is not supported".to_owned()))
+        }
+
+        async fn search(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            query: &str,
+            limit: u32,
+        ) -> Result<Vec<TrackMetadata>, LinkError> {
+            self.push(Event::Search(
+                plugin.clone(),
+                source.clone(),
+                query.to_owned(),
+                limit,
+            ));
+            self.catalogue
+                .clone()
+                .ok_or_else(|| LinkError("search is not supported".to_owned()))
         }
 
         async fn set_volume(
@@ -1127,6 +1270,12 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with_catalogue(None)
+        }
+
+        /// A harness whose plugins answer `browse`/`search` with `catalogue`,
+        /// or fail when it is `None`.
+        fn with_catalogue(catalogue: Option<Vec<TrackMetadata>>) -> Self {
             let mut registry = Registry::new(DaemonConfig::default());
             registry.add_plugin(RegisteredPlugin {
                 id: PluginId::new("cast"),
@@ -1178,7 +1327,10 @@ mod tests {
                 graph: graph.clone(),
                 pending: Arc::new(StdMutex::new(Vec::new())),
             });
-            let link = Arc::new(FakeLink::default());
+            let link = Arc::new(FakeLink {
+                catalogue,
+                ..FakeLink::default()
+            });
             let state = DaemonState::new(registry, backend, link.clone(), CrossfadeCurve::Linear);
             Self {
                 state,
@@ -1913,5 +2065,103 @@ mod tests {
 
         assert!(changed);
         assert_eq!(h.state.status().await, PlaybackStatus::Paused);
+    }
+
+    // --- browse / search ---------------------------------------------------
+    //
+    // Catalogue queries, which are how a source with many playable items —
+    // internet radio, a UPnP server — becomes usable without putting every
+    // item in the source list that arbitration switches between.
+
+    fn station(id: &str, title: &str) -> TrackMetadata {
+        TrackMetadata {
+            id: Some(batahola_core::TrackId::new(id)),
+            title: Some(title.to_owned()),
+            ..TrackMetadata::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_reaches_the_owning_plugin_and_returns_its_items() {
+        let h = Harness::with_catalogue(Some(vec![station("http://a", "Radio A")]));
+
+        let items = h.state.browse("cast0", "/genres/rock").await.unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title.as_deref(), Some("Radio A"));
+        assert!(h.link.events().contains(&Event::Browse(
+            PluginId::new("cast"),
+            SourceId::new("cast0"),
+            "/genres/rock".to_owned()
+        )));
+    }
+
+    #[tokio::test]
+    async fn browsing_does_not_require_the_source_to_be_active_or_disturb_what_is() {
+        // The whole point of naming the source explicitly: picking a station
+        // while Bluetooth still plays must not interrupt Bluetooth.
+        let h = Harness::with_catalogue(Some(vec![station("http://a", "Radio A")]));
+        h.state.activate_source("bt0").await.unwrap();
+
+        h.state.browse("cast0", "").await.unwrap();
+
+        assert_eq!(
+            h.state.active_source().await,
+            Some(SourceId::new("bt0")),
+            "a catalogue query must take no audio path"
+        );
+        assert!(
+            !h.link
+                .events()
+                .iter()
+                .any(|e| matches!(e, Event::Activate(_, s, _) if s == &SourceId::new("cast0"))),
+            "browsing must not activate the source being browsed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_container_is_not_reported_as_a_failure() {
+        // The distinction the return value exists for: a genre with no
+        // stations must not look like a plugin that could not answer.
+        let h = Harness::with_catalogue(Some(Vec::new()));
+        assert_eq!(h.state.browse("cast0", "/empty").await, Ok(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn browsing_an_unknown_source_is_distinguishable_from_a_plugin_failure() {
+        let h = Harness::with_catalogue(Some(Vec::new()));
+        assert_eq!(
+            h.state.browse("nope", "").await,
+            Err(CatalogueError::UnknownSource)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_cannot_browse_surfaces_its_own_message() {
+        // `None` stands in for a source that never declared BROWSE. The daemon
+        // does not gate on the capability itself — it forwards and lets the
+        // plugin answer, so a third-party source needs no daemon change.
+        let h = Harness::with_catalogue(None);
+        assert_eq!(
+            h.state.browse("cast0", "").await,
+            Err(CatalogueError::Link(LinkError(
+                "browse is not supported".to_owned()
+            )))
+        );
+    }
+
+    #[tokio::test]
+    async fn search_forwards_the_query_and_its_limit_verbatim() {
+        let h = Harness::with_catalogue(Some(vec![station("http://b", "Radio B")]));
+
+        let items = h.state.search("cast0", "jazz", 25).await.unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert!(h.link.events().contains(&Event::Search(
+            PluginId::new("cast"),
+            SourceId::new("cast0"),
+            "jazz".to_owned(),
+            25
+        )));
     }
 }
