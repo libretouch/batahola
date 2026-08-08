@@ -30,6 +30,23 @@ pub trait Control: Send + Sync {
     /// "the daemon rejected it" apart from any other bus failure.
     async fn activate_source(&self, id: &str) -> Result<(), ApiError>;
 
+    /// Activate a source and load a specific item within it — how a browsed
+    /// station or a preset is played.
+    async fn activate_source_item(&self, id: &str, item_id: &str) -> Result<(), ApiError>;
+
+    /// List a container within a source's catalogue; empty `path` is the root.
+    ///
+    /// Names the source rather than acting on the active one, so a station can
+    /// be chosen without interrupting whatever is currently playing.
+    async fn browse(&self, id: &str, path: &str) -> Result<Vec<TrackMetadata>, ApiError>;
+
+    async fn search(
+        &self,
+        id: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<TrackMetadata>, ApiError>;
+
     async fn play(&self) -> Result<(), ApiError>;
     async fn pause(&self) -> Result<(), ApiError>;
     async fn stop(&self) -> Result<(), ApiError>;

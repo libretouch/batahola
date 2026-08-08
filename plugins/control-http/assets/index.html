@@ -96,11 +96,16 @@
     gap: 10px;
     margin-top: 8px;
   }
+  /* A source is one row with up to two actions: select it, and — only when it
+     declared BROWSE — open its catalogue. They are separate buttons because
+     they are separate intents: browsing must not switch the audio. */
+  .source-row { display: flex; gap: 8px; }
   .source-btn {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     text-align: left;
     padding: 18px 16px;
     border-radius: 14px;
@@ -111,6 +116,17 @@
     font-weight: 500;
     -webkit-tap-highlight-color: transparent;
   }
+  .browse-btn {
+    flex: 0 0 auto;
+    width: 56px;
+    border-radius: 14px;
+    border: 2px solid transparent;
+    background: var(--panel);
+    color: var(--muted);
+    font-size: 1.2rem;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .browse-btn:active { background: var(--panel-hi); color: var(--text); }
   .source-btn:active { background: var(--panel-hi); }
   .source-btn.active {
     border-color: var(--accent);
@@ -174,8 +190,74 @@
   }
   input[type="checkbox"] { width: 20px; height: 20px; }
 
+  /* Catalogue browser. Rows are deliberately the same height as the source
+     buttons: on an appliance this is operated with a thumb, not a mouse. */
+  #browse-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  #browse-bar button {
+    flex: 0 0 auto;
+    width: 40px;
+    padding: 8px 0;
+    border-radius: 10px;
+    border: none;
+    background: var(--panel-hi);
+    color: var(--text);
+    font-size: 1rem;
+  }
+  #browse-bar button:disabled { opacity: 0.35; }
+  #browse-crumb {
+    flex: 1;
+    min-width: 0;
+    color: var(--muted);
+    font-size: 0.9rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #browse-query {
+    width: 100%;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+    border-radius: 10px;
+    border: none;
+    background: var(--panel-hi);
+    color: var(--text);
+    font-size: 1rem;
+  }
+  #browse-list { display: flex; flex-direction: column; gap: 6px; }
+  .browse-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    text-align: left;
+    padding: 14px 14px;
+    border-radius: 10px;
+    border: none;
+    background: var(--panel-hi);
+    color: var(--text);
+    font-size: 1rem;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .browse-row:active { background: var(--accent); color: var(--accent-text); }
+  .browse-row .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .browse-row .sub { color: var(--muted); font-size: 0.85rem; flex: 0 0 auto; }
+  .browse-row:active .sub { color: var(--accent-text); }
+  #browse-empty, #browse-error {
+    color: var(--muted);
+    padding: 10px 4px;
+    font-size: 0.95rem;
+  }
+  #browse-error { color: var(--danger); }
+
   button, .source-btn { cursor: pointer; }
   button:disabled, .source-btn:disabled { opacity: 0.5; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -191,6 +273,19 @@
 <h1>Sources</h1>
 <div id="sources"></div>
 <div id="sources-empty">no sources registered</div>
+
+<h1 id="browse-heading" hidden>Browse</h1>
+<div class="card" id="browse-card" hidden>
+  <div id="browse-bar">
+    <button id="browse-back" title="Back">◀</button>
+    <span id="browse-crumb"></span>
+    <button id="browse-close" title="Close">✕</button>
+  </div>
+  <input type="search" id="browse-query" placeholder="Search…" hidden>
+  <div id="browse-list"></div>
+  <div id="browse-empty" hidden>nothing here</div>
+  <div id="browse-error" hidden></div>
+</div>
 
 <h1>Transport</h1>
 <div class="card transport">
@@ -278,12 +373,28 @@ function renderSources(sources, activateInFlight) {
   container.innerHTML = "";
   el("sources-empty").style.display = sources.length ? "none" : "block";
   for (const source of sources) {
+    const row = document.createElement("div");
+    row.className = "source-row";
+
     const button = document.createElement("button");
     button.className = "source-btn" + (source.active ? " active" : "");
     button.disabled = activateInFlight;
     button.innerHTML = `<span>${escapeHtml(source.display_name)}</span><span class="mark">●</span>`;
     button.addEventListener("click", () => activateSource(source.id));
-    container.appendChild(button);
+    row.appendChild(button);
+
+    // Only for sources that declared BROWSE, so the UI never issues a query
+    // the plugin is certain to refuse.
+    if (source.browsable) {
+      const browse = document.createElement("button");
+      browse.className = "browse-btn";
+      browse.title = `Browse ${source.display_name}`;
+      browse.textContent = "☰";
+      browse.addEventListener("click", () => openBrowse(source));
+      row.appendChild(browse);
+    }
+
+    container.appendChild(row);
   }
 }
 
@@ -291,6 +402,125 @@ function escapeHtml(text) {
   const div = document.createElement("div");
   div.textContent = text;
   return div.innerHTML;
+}
+
+// --- catalogue browser ------------------------------------------------------
+//
+// Browsing names its source explicitly and never activates it: choosing a
+// station while something else plays is the normal case, so opening this panel
+// must not interrupt the audio. Only playing an item switches sources.
+
+// `stack` is the trail of paths walked from the root, which is what makes Back
+// work without asking the plugin for a parent it may not model.
+let browseState = null;
+
+function openBrowse(source) {
+  browseState = { source: source.id, name: source.display_name, stack: [""], searchable: source.searchable };
+  el("browse-heading").hidden = false;
+  el("browse-card").hidden = false;
+  const query = el("browse-query");
+  query.hidden = !source.searchable;
+  query.value = "";
+  loadBrowse("");
+}
+
+function closeBrowse() {
+  browseState = null;
+  el("browse-heading").hidden = true;
+  el("browse-card").hidden = true;
+}
+
+async function loadBrowse(path) {
+  if (!browseState) return;
+  const source = browseState.source;
+  try {
+    const dto = await api(`/api/sources/${encodeURIComponent(source)}/browse?path=${encodeURIComponent(path)}`);
+    // A slow reply for a panel the user has since closed or re-pointed must
+    // not overwrite what is on screen now.
+    if (!browseState || browseState.source !== source) return;
+    renderBrowse(dto.items);
+  } catch (err) {
+    showBrowseError(err.message);
+  }
+}
+
+async function runSearch(text) {
+  if (!browseState) return;
+  const source = browseState.source;
+  try {
+    const dto = await api(`/api/sources/${encodeURIComponent(source)}/search?q=${encodeURIComponent(text)}`);
+    if (!browseState || browseState.source !== source) return;
+    renderBrowse(dto.items);
+    el("browse-crumb").textContent = `${browseState.name} · “${text}”`;
+  } catch (err) {
+    showBrowseError(err.message);
+  }
+}
+
+function renderBrowse(items) {
+  el("browse-error").hidden = true;
+  const list = el("browse-list");
+  list.innerHTML = "";
+  el("browse-empty").hidden = items.length > 0;
+
+  const path = browseState.stack[browseState.stack.length - 1];
+  el("browse-crumb").textContent = path ? `${browseState.name} · ${path}` : browseState.name;
+  el("browse-back").disabled = browseState.stack.length <= 1;
+
+  for (const item of items) {
+    const row = document.createElement("button");
+    row.className = "browse-row";
+
+    const label = document.createElement("span");
+    label.className = "label";
+    label.textContent = item.title;
+    row.appendChild(label);
+
+    const sub = document.createElement("span");
+    sub.className = "sub";
+    // A container offers descent; anything else is played. An entry with both
+    // descends, since that is the non-destructive of the two.
+    sub.textContent = item.container_path != null
+      ? "›"
+      : (item.duration_ms != null ? formatDuration(item.duration_ms) : "▶");
+    row.appendChild(sub);
+
+    if (item.container_path != null) {
+      row.addEventListener("click", () => {
+        browseState.stack.push(item.container_path);
+        loadBrowse(item.container_path);
+      });
+    } else if (item.id != null) {
+      row.addEventListener("click", () => playItem(item.id));
+    } else {
+      row.disabled = true;
+    }
+
+    list.appendChild(row);
+  }
+}
+
+function showBrowseError(message) {
+  const error = el("browse-error");
+  error.textContent = message;
+  error.hidden = false;
+  el("browse-list").innerHTML = "";
+  el("browse-empty").hidden = true;
+}
+
+async function playItem(itemId) {
+  try {
+    await api(`/api/sources/${encodeURIComponent(browseState.source)}/play`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ item: itemId }),
+    });
+    setBanner(false);
+  } catch (err) {
+    showBrowseError(err.message);
+  } finally {
+    refresh();
+  }
 }
 
 async function activateSource(id) {
@@ -326,6 +556,22 @@ async function refresh() {
     setBanner(true);
   }
 }
+
+el("browse-close").addEventListener("click", closeBrowse);
+el("browse-back").addEventListener("click", () => {
+  if (!browseState || browseState.stack.length <= 1) return;
+  browseState.stack.pop();
+  loadBrowse(browseState.stack[browseState.stack.length - 1]);
+});
+
+const browseQuery = el("browse-query");
+browseQuery.addEventListener("change", () => {
+  const text = browseQuery.value.trim();
+  // Clearing the box returns to wherever the user had browsed to, rather than
+  // leaving stale results on screen.
+  if (text) runSearch(text);
+  else loadBrowse(browseState ? browseState.stack[browseState.stack.length - 1] : "");
+});
 
 el("btn-play").addEventListener("click", () => transport("play"));
 el("btn-pause").addEventListener("click", () => transport("pause"));

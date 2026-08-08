@@ -4,7 +4,7 @@
 //! be tested — has no `axum` state, no `zbus`, nothing async, to get in the
 //! way of a unit test.
 
-use batahola_core::TrackMetadata;
+use batahola_core::{SourceCapabilities, TrackMetadata};
 use batahola_ipc::SourceDescriptor;
 use serde::{Deserialize, Serialize};
 
@@ -104,17 +104,118 @@ pub struct SourceDto {
     pub id: String,
     pub display_name: String,
     pub active: bool,
+    /// Whether the source has a catalogue to list. The UI shows a "browse"
+    /// affordance only for these, so it never issues a query that the daemon
+    /// would forward to a plugin certain to refuse it.
+    pub browsable: bool,
+    pub searchable: bool,
 }
 
 impl SourceDto {
     #[must_use]
     pub fn from_descriptor(descriptor: SourceDescriptor, active_source: &str) -> Self {
+        let capabilities = SourceCapabilities::from_bits_truncate(descriptor.capabilities);
         Self {
             active: descriptor.id == active_source,
+            browsable: capabilities.contains(SourceCapabilities::BROWSE),
+            searchable: capabilities.contains(SourceCapabilities::SEARCH),
             id: descriptor.id,
             display_name: descriptor.display_name,
         }
     }
+}
+
+/// One entry of `GET /api/sources/{id}/browse`.
+///
+/// Deliberately not [`TrackDto`]: a browse entry answers "what can I do with
+/// this", which a now-playing readout has no notion of. `container_path` and
+/// `id` are the two actions available — descend, or play — and an entry may
+/// carry either, both, or (for a decorative heading) neither.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BrowseItemDto {
+    /// Item id to pass to `POST /api/sources/{id}/play`. Absent for a
+    /// container that cannot itself be played.
+    pub id: Option<String>,
+    /// Path to pass back to `browse` to descend. Absent for a leaf.
+    pub container_path: Option<String>,
+    pub title: String,
+    pub artist: Option<String>,
+    pub duration_ms: Option<u64>,
+}
+
+impl From<&TrackMetadata> for BrowseItemDto {
+    fn from(meta: &TrackMetadata) -> Self {
+        Self {
+            id: meta.id.as_ref().map(ToString::to_string),
+            container_path: meta.container_path.clone(),
+            // A row with no label is unclickable in practice, so fall back the
+            // same way the CLI does rather than serving an empty string.
+            title: meta.display_label(),
+            artist: meta.artist.clone(),
+            duration_ms: meta
+                .duration
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
+/// `GET /api/sources/{id}/browse`, with the path echoed back so a client that
+/// issued several queries can tell which one this answers.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BrowseDto {
+    pub source_id: String,
+    pub path: String,
+    pub items: Vec<BrowseItemDto>,
+}
+
+/// Query string of `GET /api/sources/{id}/browse`.
+#[derive(Debug, Default, Deserialize)]
+pub struct BrowseQuery {
+    /// Empty (or absent) means the root of the source's catalogue.
+    #[serde(default)]
+    pub path: String,
+}
+
+/// Query string of `GET /api/sources/{id}/search`.
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    pub q: String,
+    #[serde(default = "default_search_limit")]
+    pub limit: u32,
+}
+
+/// Enough to fill a phone screen several times over without asking a plugin
+/// to serialise a whole station directory into one D-Bus reply.
+const fn default_search_limit() -> u32 {
+    50
+}
+
+/// Ceiling on `limit`, so a client cannot ask a plugin for an unbounded
+/// result set across the bus.
+const MAX_SEARCH_LIMIT: u32 = 500;
+
+/// Validate a client-supplied search, rejecting an empty query rather than
+/// forwarding it — "match everything" is what `browse` is for, and plugins
+/// differ on what an empty query means.
+pub fn parse_search(query: &SearchQuery) -> Result<(&str, u32), ApiError> {
+    let text = query.q.trim();
+    if text.is_empty() {
+        return Err(ApiError::BadRequest("q must not be empty".to_owned()));
+    }
+    if query.limit == 0 || query.limit > MAX_SEARCH_LIMIT {
+        return Err(ApiError::BadRequest(format!(
+            "limit must be within 1..={MAX_SEARCH_LIMIT}, got {}",
+            query.limit
+        )));
+    }
+    Ok((text, query.limit))
+}
+
+/// Body of `POST /api/sources/{id}/play`.
+#[derive(Debug, Deserialize)]
+pub struct PlayItemRequest {
+    /// Item id from a browse or search result.
+    pub item: String,
 }
 
 /// Body of `PUT /api/volume`.
@@ -255,5 +356,141 @@ mod tests {
         };
         assert!(SourceDto::from_descriptor(descriptor.clone(), "aux0").active);
         assert!(!SourceDto::from_descriptor(descriptor, "bt_0").active);
+    }
+
+    fn descriptor_with(capabilities: SourceCapabilities) -> SourceDescriptor {
+        SourceDescriptor {
+            id: "radio".into(),
+            display_name: "Internet Radio".into(),
+            capabilities: capabilities.bits(),
+            format: batahola_ipc::wire::StreamFormatWire {
+                rate: 48_000,
+                channels: 2,
+                sample_format: 3,
+                clock: batahola_ipc::wire::ClockWire {
+                    kind: 0,
+                    shares_mclk: false,
+                },
+            },
+            icon_name: String::new(),
+            default_mix: 0,
+        }
+    }
+
+    #[test]
+    fn a_source_advertises_browsing_only_when_it_declared_the_capability() {
+        // The UI keys its browse affordance off this, so that it never issues
+        // a query a plugin is certain to refuse.
+        let radio = SourceDto::from_descriptor(
+            descriptor_with(SourceCapabilities::LIVE_STREAM | SourceCapabilities::BROWSE),
+            "",
+        );
+        assert!(radio.browsable);
+        assert!(!radio.searchable, "BROWSE alone does not imply SEARCH");
+
+        let aux = SourceDto::from_descriptor(descriptor_with(SourceCapabilities::LIVE_STREAM), "");
+        assert!(!aux.browsable);
+    }
+
+    #[test]
+    fn unknown_capability_bits_do_not_discard_the_ones_we_understand() {
+        // A newer plugin may set bits this build has never heard of; truncating
+        // rather than failing keeps it usable instead of rendering it inert.
+        let descriptor = SourceDescriptor {
+            capabilities: SourceCapabilities::BROWSE.bits() | 1 << 30,
+            ..descriptor_with(SourceCapabilities::empty())
+        };
+        assert!(SourceDto::from_descriptor(descriptor, "").browsable);
+    }
+
+    #[test]
+    fn a_container_and_a_station_expose_the_two_different_actions() {
+        let container = BrowseItemDto::from(&TrackMetadata {
+            title: Some("Rock".into()),
+            container_path: Some("/genres/rock".into()),
+            ..TrackMetadata::default()
+        });
+        assert_eq!(container.container_path.as_deref(), Some("/genres/rock"));
+        assert_eq!(container.id, None, "a genre is not itself playable");
+
+        let station = BrowseItemDto::from(&TrackMetadata {
+            title: Some("Example Radio Six".into()),
+            id: Some(batahola_core::TrackId::new("http://stream.example/6")),
+            ..TrackMetadata::default()
+        });
+        assert_eq!(station.id.as_deref(), Some("http://stream.example/6"));
+        assert_eq!(station.container_path, None);
+        assert_eq!(station.duration_ms, None, "a stream has no length");
+    }
+
+    #[test]
+    fn a_browse_entry_without_a_title_still_gets_a_label() {
+        // An unlabelled row is unclickable in practice, so fall back the same
+        // way the CLI does rather than serving an empty string.
+        let item = BrowseItemDto::from(&TrackMetadata {
+            id: Some(batahola_core::TrackId::new("http://stream.example/9")),
+            ..TrackMetadata::default()
+        });
+        assert_eq!(item.title, "http://stream.example/9");
+    }
+
+    #[test]
+    fn search_rejects_an_empty_query_rather_than_forwarding_it() {
+        // "Match everything" is what browse is for, and plugins disagree about
+        // what an empty query means.
+        let err = parse_search(&SearchQuery {
+            q: "   ".into(),
+            limit: 50,
+        })
+        .unwrap_err();
+        assert_eq!(err, ApiError::BadRequest("q must not be empty".into()));
+    }
+
+    #[test]
+    fn search_trims_the_query_and_bounds_the_limit() {
+        assert_eq!(
+            parse_search(&SearchQuery {
+                q: "  jazz ".into(),
+                limit: 25,
+            }),
+            Ok(("jazz", 25))
+        );
+
+        for limit in [0, MAX_SEARCH_LIMIT + 1] {
+            assert!(
+                parse_search(&SearchQuery {
+                    q: "jazz".into(),
+                    limit,
+                })
+                .is_err(),
+                "limit {limit} must be refused before reaching the bus"
+            );
+        }
+        assert!(
+            parse_search(&SearchQuery {
+                q: "jazz".into(),
+                limit: MAX_SEARCH_LIMIT,
+            })
+            .is_ok()
+        );
+    }
+
+    // The two `#[serde(default)]` attributes below are what let a client omit
+    // `path` and `limit`; exercised through JSON rather than a query string
+    // because the defaulting is serde's, not axum's.
+
+    #[test]
+    fn an_absent_browse_path_means_the_root() {
+        let query: BrowseQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(query.path, "");
+
+        let query: BrowseQuery = serde_json::from_str(r#"{"path":"/genres/rock"}"#).unwrap();
+        assert_eq!(query.path, "/genres/rock");
+    }
+
+    #[test]
+    fn an_absent_search_limit_falls_back_to_the_default() {
+        let query: SearchQuery = serde_json::from_str(r#"{"q":"jazz"}"#).unwrap();
+        assert_eq!(query.limit, default_search_limit());
     }
 }

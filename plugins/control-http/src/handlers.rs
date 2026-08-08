@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::Html,
     routing::{get, post, put},
@@ -19,7 +19,8 @@ use axum::{
 use crate::{
     control::Control,
     dto::{
-        MutedRequest, SourceDto, StatusDto, TrackDto, VolumeRequest, active_source_or_none,
+        BrowseDto, BrowseItemDto, BrowseQuery, MutedRequest, PlayItemRequest, SearchQuery,
+        SourceDto, StatusDto, TrackDto, VolumeRequest, active_source_or_none, parse_search,
         parse_volume_percent, status_label, volume_to_percent,
     },
     error::ApiError,
@@ -45,6 +46,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/status", get(status_handler))
         .route("/api/sources", get(sources_handler))
         .route("/api/sources/{id}/activate", post(activate_handler))
+        .route("/api/sources/{id}/browse", get(browse_handler))
+        .route("/api/sources/{id}/search", get(search_handler))
+        .route("/api/sources/{id}/play", post(play_item_handler))
         .route("/api/play", post(play_handler))
         .route("/api/pause", post(pause_handler))
         .route("/api/stop", post(stop_handler))
@@ -104,6 +108,68 @@ async fn activate_handler(
         return Err(ApiError::UnknownSource(id));
     }
     state.control.activate_source(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/sources/{id}/browse?path=…`.
+///
+/// A read, so it deliberately does *not* activate the source: browsing is how
+/// a source gets chosen, and interrupting whatever is playing in order to look
+/// at a list would make the affordance unusable.
+///
+/// Unlike [`activate_handler`] this does not pre-check the id against the
+/// source list — the daemon answers `UnknownObject` for a source it does not
+/// have, and paying for a `ListSources` round trip on every level of a browse
+/// tree to duplicate that check is not worth it.
+async fn browse_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<BrowseQuery>,
+) -> Result<Json<BrowseDto>, ApiError> {
+    let items = state.control.browse(&id, &query.path).await?;
+    Ok(Json(BrowseDto {
+        source_id: id,
+        path: query.path,
+        items: items.iter().map(BrowseItemDto::from).collect(),
+    }))
+}
+
+/// `GET /api/sources/{id}/search?q=…&limit=…`.
+async fn search_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<BrowseDto>, ApiError> {
+    let (text, limit) = parse_search(&query)?;
+    let items = state.control.search(&id, text, limit).await?;
+    Ok(Json(BrowseDto {
+        source_id: id,
+        // Search results do not live at a path; the query stands in for one so
+        // a client can still tell which request a response answers.
+        path: format!("?q={text}"),
+        items: items.iter().map(BrowseItemDto::from).collect(),
+    }))
+}
+
+/// `POST /api/sources/{id}/play` with `{"item": "…"}`.
+///
+/// Activates the source *and* loads the item, which is why it is one call
+/// rather than activate-then-load from the client: the daemon guarantees the
+/// ordering, so the load never lands on a source that does not yet hold the
+/// audio path.
+async fn play_item_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PlayItemRequest>,
+) -> Result<StatusCode, ApiError> {
+    if body.item.is_empty() {
+        return Err(ApiError::BadRequest("item must not be empty".to_owned()));
+    }
+    let sources = state.control.list_sources().await?;
+    if !sources.iter().any(|source| source.id == id) {
+        return Err(ApiError::UnknownSource(id));
+    }
+    state.control.activate_source_item(&id, &body.item).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -198,6 +264,14 @@ mod tests {
         sources: Vec<SourceDescriptor>,
         fail: Option<ApiError>,
         activated: Mutex<Option<String>>,
+        /// What `browse`/`search` return.
+        catalogue: Vec<TrackMetadata>,
+        /// The last `(source, item)` passed to `activate_source_item`, so a
+        /// test can confirm both halves reached the daemon rather than only
+        /// that the handler returned success.
+        played_item: Mutex<Option<(String, String)>>,
+        /// The last `(query, limit)` passed to `search`.
+        searched: Mutex<Option<(String, u32)>>,
     }
 
     impl Default for FakeControl {
@@ -211,6 +285,9 @@ mod tests {
                 sources: vec![source("aux0")],
                 fail: None,
                 activated: Mutex::new(None),
+                catalogue: Vec::new(),
+                played_item: Mutex::new(None),
+                searched: Mutex::new(None),
             }
         }
     }
@@ -255,6 +332,33 @@ mod tests {
             Ok(())
         }
 
+        async fn activate_source_item(&self, id: &str, item_id: &str) -> Result<(), ApiError> {
+            if let Some(err) = self.fail.clone() {
+                return Err(err);
+            }
+            *self.played_item.lock().unwrap() = Some((id.to_owned(), item_id.to_owned()));
+            Ok(())
+        }
+
+        async fn browse(&self, _id: &str, _path: &str) -> Result<Vec<TrackMetadata>, ApiError> {
+            self.fail
+                .clone()
+                .map_or_else(|| Ok(self.catalogue.clone()), Err)
+        }
+
+        async fn search(
+            &self,
+            _id: &str,
+            query: &str,
+            limit: u32,
+        ) -> Result<Vec<TrackMetadata>, ApiError> {
+            if let Some(err) = self.fail.clone() {
+                return Err(err);
+            }
+            *self.searched.lock().unwrap() = Some((query.to_owned(), limit));
+            Ok(self.catalogue.clone())
+        }
+
         async fn play(&self) -> Result<(), ApiError> {
             self.fail.clone().map_or(Ok(()), Err)
         }
@@ -287,6 +391,26 @@ mod tests {
     fn state_with(control: FakeControl) -> AppState {
         AppState {
             control: Arc::new(control),
+        }
+    }
+
+    /// Like [`state_with`], but keeps the fake so a test can inspect what the
+    /// handler actually forwarded.
+    fn state_and_fake(control: FakeControl) -> (AppState, Arc<FakeControl>) {
+        let control = Arc::new(control);
+        (
+            AppState {
+                control: Arc::clone(&control) as Arc<dyn Control>,
+            },
+            control,
+        )
+    }
+
+    fn station(id: &str, title: &str) -> TrackMetadata {
+        TrackMetadata {
+            id: Some(batahola_core::TrackId::new(id)),
+            title: Some(title.to_owned()),
+            ..TrackMetadata::default()
         }
     }
 
@@ -424,6 +548,196 @@ mod tests {
             play_handler(State(down_state)).await.unwrap_err(),
             ApiError::NoConnection
         );
+    }
+
+    // --- browse / search / play-item ---------------------------------------
+
+    #[tokio::test]
+    async fn browse_returns_the_catalogue_and_echoes_the_path_it_answers() {
+        let state = state_with(FakeControl {
+            catalogue: vec![
+                TrackMetadata {
+                    title: Some("Rock".into()),
+                    container_path: Some("/genres/rock".into()),
+                    ..TrackMetadata::default()
+                },
+                station("http://stream.example/6", "Example Radio Six"),
+            ],
+            ..FakeControl::default()
+        });
+
+        let Json(dto) = browse_handler(
+            State(state),
+            Path("radio".into()),
+            Query(BrowseQuery {
+                path: "/genres".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(dto.source_id, "radio");
+        assert_eq!(dto.path, "/genres");
+        assert_eq!(dto.items.len(), 2);
+        assert_eq!(dto.items[0].container_path.as_deref(), Some("/genres/rock"));
+        assert_eq!(dto.items[1].id.as_deref(), Some("http://stream.example/6"));
+    }
+
+    #[tokio::test]
+    async fn browsing_never_activates_the_source_it_lists() {
+        // The point of naming the source explicitly: a user must be able to
+        // look through stations without interrupting what is playing.
+        let (state, fake) = state_and_fake(FakeControl::default());
+
+        let _ = browse_handler(
+            State(state),
+            Path("radio".into()),
+            Query(BrowseQuery::default()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*fake.activated.lock().unwrap(), None);
+        assert_eq!(*fake.played_item.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_container_is_an_empty_list_not_an_error() {
+        let state = state_with(FakeControl::default());
+        let Json(dto) = browse_handler(
+            State(state),
+            Path("radio".into()),
+            Query(BrowseQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert!(dto.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_cannot_browse_surfaces_as_a_bad_gateway() {
+        // The daemon forwards to the plugin, which refuses; that is a failed
+        // upstream call, not a bad request from the client.
+        let state = state_with(FakeControl {
+            fail: Some(ApiError::Bus("browse is not supported".into())),
+            ..FakeControl::default()
+        });
+        let err = browse_handler(
+            State(state),
+            Path("aux0".into()),
+            Query(BrowseQuery::default()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn search_forwards_the_trimmed_query_and_its_limit() {
+        let (state, fake) = state_and_fake(FakeControl {
+            catalogue: vec![station("http://stream.example/j", "Example Jazz Radio")],
+            ..FakeControl::default()
+        });
+
+        let Json(dto) = search_handler(
+            State(state),
+            Path("radio".into()),
+            Query(SearchQuery {
+                q: "  jazz ".into(),
+                limit: 10,
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(dto.items.len(), 1);
+        assert_eq!(
+            *fake.searched.lock().unwrap(),
+            Some(("jazz".to_owned(), 10))
+        );
+    }
+
+    #[tokio::test]
+    async fn search_rejects_a_blank_query_before_touching_the_daemon() {
+        let (state, fake) = state_and_fake(FakeControl::default());
+        let err = search_handler(
+            State(state),
+            Path("radio".into()),
+            Query(SearchQuery {
+                q: String::new(),
+                limit: 50,
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(*fake.searched.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn playing_an_item_forwards_both_the_source_and_the_item() {
+        let (state, fake) = state_and_fake(FakeControl {
+            sources: vec![source("radio")],
+            ..FakeControl::default()
+        });
+
+        let status = play_item_handler(
+            State(state),
+            Path("radio".into()),
+            Json(PlayItemRequest {
+                item: "http://stream.example/6".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            *fake.played_item.lock().unwrap(),
+            Some(("radio".to_owned(), "http://stream.example/6".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn playing_an_item_on_an_unknown_source_is_not_found() {
+        let state = state_with(FakeControl {
+            sources: vec![source("aux0")],
+            ..FakeControl::default()
+        });
+        let err = play_item_handler(
+            State(state),
+            Path("radio".into()),
+            Json(PlayItemRequest {
+                item: "http://stream.example/6".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, ApiError::UnknownSource("radio".into()));
+    }
+
+    #[tokio::test]
+    async fn playing_an_empty_item_is_rejected_rather_than_activating_the_source() {
+        // Without the guard this would silently degrade into a plain activate,
+        // which is a different action than the one the client asked for.
+        let (state, fake) = state_and_fake(FakeControl {
+            sources: vec![source("radio")],
+            ..FakeControl::default()
+        });
+        let err = play_item_handler(
+            State(state),
+            Path("radio".into()),
+            Json(PlayItemRequest {
+                item: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(*fake.activated.lock().unwrap(), None);
+        assert_eq!(*fake.played_item.lock().unwrap(), None);
     }
 
     #[tokio::test]

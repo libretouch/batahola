@@ -169,6 +169,39 @@ impl Control for DaemonLink {
             .map_err(bus_err)
     }
 
+    async fn activate_source_item(&self, id: &str, item_id: &str) -> Result<(), ApiError> {
+        self.proxy()
+            .await?
+            .activate_source_item(id, item_id)
+            .await
+            .map_err(bus_err)
+    }
+
+    async fn browse(&self, id: &str, path: &str) -> Result<Vec<TrackMetadata>, ApiError> {
+        let items = self
+            .proxy()
+            .await?
+            .browse(id, path)
+            .await
+            .map_err(bus_err)?;
+        Ok(items.iter().map(metadata::decode).collect())
+    }
+
+    async fn search(
+        &self,
+        id: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<TrackMetadata>, ApiError> {
+        let items = self
+            .proxy()
+            .await?
+            .search(id, query, limit)
+            .await
+            .map_err(bus_err)?;
+        Ok(items.iter().map(metadata::decode).collect())
+    }
+
     async fn play(&self) -> Result<(), ApiError> {
         self.proxy().await?.play().await.map_err(bus_err)
     }
