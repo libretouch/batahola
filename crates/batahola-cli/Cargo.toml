@@ -1,0 +1,23 @@
+[package]
+name = "batahola-cli"
+description = "Command-line control surface for the Batahola daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "batahola"
+path = "src/main.rs"
+
+[dependencies]
+batahola-core = { workspace = true }
+batahola-ipc = { workspace = true }
+zbus = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+clap = { workspace = true }
+anyhow = { workspace = true }
+
+[lints]
+workspace = true
