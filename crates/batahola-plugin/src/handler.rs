@@ -1,0 +1,179 @@
+//! The trait a plugin author implements.
+
+use async_trait::async_trait;
+use batahola_core::{ActivationCause, Result, SourceId, TrackId, TrackMetadata, Volume};
+use batahola_ipc::SourceDescriptor;
+
+use crate::PluginContext;
+
+/// Behaviour of one plugin's sources.
+///
+/// Only [`sources`](Self::sources), [`activate`](Self::activate), and
+/// [`deactivate`](Self::deactivate) are required. Every other method defaults
+/// to reporting the operation unsupported, which matches what the plugin
+/// should be advertising in its [`SourceCapabilities`]: an aux-in plugin has no
+/// meaningful `next`, and internal radio cannot seek.
+///
+/// [`SourceCapabilities`]: batahola_core::SourceCapabilities
+#[async_trait]
+pub trait SourceHandler: std::fmt::Debug + Send + Sync {
+    /// Sources this plugin currently offers.
+    ///
+    /// Called at registration and whenever the SDK is asked to refresh. A
+    /// discovery-driven plugin should also push changes via
+    /// [`PluginContext::update_sources`](crate::PluginContext::update_sources).
+    async fn sources(&self) -> Vec<SourceDescriptor>;
+
+    /// Called once, after registration succeeds, with the handle for calling
+    /// back into the daemon.
+    ///
+    /// This is how a plugin obtains a [`PluginContext`]. The other methods
+    /// deliberately do not take one: almost everything a plugin needs to push
+    /// — announcing a node, refreshing its source list as devices appear,
+    /// reporting metadata — happens on the plugin's own schedule from a
+    /// background task, not inside a call the daemon initiated.
+    ///
+    /// Store the context (a `OnceLock`, or a `Mutex<Option<_>>` if you need
+    /// to replace it) and spawn whatever watching the plugin does. The
+    /// default ignores it, which is right for a plugin that only ever
+    /// responds to the daemon and never volunteers anything.
+    async fn started(&self, context: PluginContext) {
+        let _ = context;
+    }
+
+    /// Take the audio path: create the PipeWire node and start producing.
+    ///
+    /// The plugin must report the node through
+    /// [`PluginContext::announce_node`](crate::PluginContext::announce_node),
+    /// or the daemon will have nothing to link and playback will be silent.
+    ///
+    /// `cause` distinguishes the two ways this happens:
+    ///
+    /// * [`ActivationCause::UserSelected`] — a person picked this source. If
+    ///   the backend can be told to start, tell it: press play over AVRCP,
+    ///   resume the Connect session, unpause the queue.
+    /// * [`ActivationCause::PluginInitiated`] — this plugin claimed the path
+    ///   because it started producing audio. It is already playing, and a
+    ///   redundant play command may confuse the backend.
+    async fn activate(&self, source: &SourceId, cause: ActivationCause) -> Result<()>;
+
+    /// Release the audio path and tear the PipeWire node down.
+    async fn deactivate(&self, source: &SourceId) -> Result<()>;
+
+    async fn play(&self, source: &SourceId) -> Result<()> {
+        Err(unsupported(source, "play"))
+    }
+
+    async fn pause(&self, source: &SourceId) -> Result<()> {
+        Err(unsupported(source, "pause"))
+    }
+
+    async fn stop(&self, source: &SourceId) -> Result<()> {
+        Err(unsupported(source, "stop"))
+    }
+
+    async fn next(&self, source: &SourceId) -> Result<()> {
+        Err(unsupported(source, "next"))
+    }
+
+    async fn previous(&self, source: &SourceId) -> Result<()> {
+        Err(unsupported(source, "previous"))
+    }
+
+    async fn seek(&self, source: &SourceId, _position: std::time::Duration) -> Result<()> {
+        Err(unsupported(source, "seek"))
+    }
+
+    async fn load(&self, source: &SourceId, _track: &TrackId) -> Result<()> {
+        Err(unsupported(source, "load"))
+    }
+
+    async fn browse(&self, source: &SourceId, _path: &str) -> Result<Vec<TrackMetadata>> {
+        Err(unsupported(source, "browse"))
+    }
+
+    async fn search(
+        &self,
+        source: &SourceId,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<TrackMetadata>> {
+        Err(unsupported(source, "search"))
+    }
+
+    /// Apply volume at the source. Only called for sources advertising
+    /// `OWN_VOLUME`; everything else is attenuated in the graph instead.
+    async fn set_volume(&self, source: &SourceId, _volume: Volume) -> Result<()> {
+        Err(unsupported(source, "set_volume"))
+    }
+
+    /// Current position within the loaded item.
+    async fn position(&self, _source: &SourceId) -> Result<std::time::Duration> {
+        Ok(std::time::Duration::ZERO)
+    }
+}
+
+fn unsupported(source: &SourceId, capability: &'static str) -> batahola_core::Error {
+    batahola_core::Error::Unsupported {
+        source_id: source.clone(),
+        capability,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Minimal;
+
+    #[async_trait]
+    impl SourceHandler for Minimal {
+        async fn sources(&self) -> Vec<SourceDescriptor> {
+            Vec::new()
+        }
+        async fn activate(&self, _source: &SourceId, _cause: ActivationCause) -> Result<()> {
+            Ok(())
+        }
+        async fn deactivate(&self, _source: &SourceId) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unimplemented_operations_report_unsupported_not_success() {
+        let handler = Minimal;
+        let source = SourceId::new("aux");
+
+        let err = handler
+            .seek(&source, std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        match err {
+            batahola_core::Error::Unsupported { capability, .. } => assert_eq!(capability, "seek"),
+            other => panic!("expected Unsupported, got {other}"),
+        }
+        assert!(handler.next(&source).await.is_err());
+        assert!(handler.browse(&source, "").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn position_defaults_to_zero_so_live_sources_need_no_override() {
+        let handler = Minimal;
+        assert_eq!(
+            handler.position(&SourceId::new("radio")).await.unwrap(),
+            std::time::Duration::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn the_handler_is_usable_behind_a_trait_object() {
+        let handler: std::sync::Arc<dyn SourceHandler> = std::sync::Arc::new(Minimal);
+        assert!(
+            handler
+                .activate(&SourceId::new("aux"), ActivationCause::UserSelected)
+                .await
+                .is_ok()
+        );
+    }
+}
