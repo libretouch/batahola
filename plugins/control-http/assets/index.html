@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Batahola</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #111417;
+    --panel: #1b2027;
+    --panel-hi: #232a33;
+    --text: #eef1f4;
+    --muted: #8a94a3;
+    --accent: #4da3ff;
+    --accent-text: #04101d;
+    --danger: #ff6b6b;
+    --ok: #57d38c;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  body {
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    max-width: 480px;
+    margin: 0 auto;
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-bottom: 32px;
+  }
+  h1 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    margin: 20px 0 4px;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+  #banner {
+    display: none;
+    background: var(--danger);
+    color: #250505;
+    font-weight: 600;
+    padding: 10px 14px;
+    border-radius: 10px;
+    margin-top: 12px;
+    text-align: center;
+  }
+  #banner.show { display: block; }
+
+  .card {
+    background: var(--panel);
+    border-radius: 14px;
+    padding: 16px;
+    margin-top: 12px;
+  }
+
+  #track-title {
+    font-size: 1.15rem;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+  #track-sub {
+    color: var(--muted);
+    margin-top: 2px;
+    font-size: 0.95rem;
+  }
+  #status-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    font-size: 0.9rem;
+    color: var(--muted);
+  }
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .dot.playing { background: var(--ok); }
+  .dot.buffering { background: var(--accent); }
+
+  /* Sources: the control this whole page exists for. Big, tappable,
+     unambiguous about which one is active. */
+  #sources {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 8px;
+  }
+  .source-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    text-align: left;
+    padding: 18px 16px;
+    border-radius: 14px;
+    border: 2px solid transparent;
+    background: var(--panel);
+    color: var(--text);
+    font-size: 1.05rem;
+    font-weight: 500;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .source-btn:active { background: var(--panel-hi); }
+  .source-btn.active {
+    border-color: var(--accent);
+    background: var(--panel-hi);
+  }
+  .source-btn .mark {
+    color: var(--accent);
+    font-weight: 700;
+    visibility: hidden;
+  }
+  .source-btn.active .mark { visibility: visible; }
+  #sources-empty {
+    color: var(--muted);
+    padding: 8px 4px;
+    font-size: 0.95rem;
+    display: none;
+  }
+
+  .transport {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .transport button {
+    flex: 1;
+    padding: 16px 0;
+    border-radius: 12px;
+    border: none;
+    background: var(--panel-hi);
+    color: var(--text);
+    font-size: 1.3rem;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .transport button:active { background: var(--accent); color: var(--accent-text); }
+
+  .volume-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 4px;
+  }
+  input[type="range"] {
+    flex: 1;
+    height: 36px;
+    accent-color: var(--accent);
+  }
+  #volume-label {
+    min-width: 3.2em;
+    text-align: right;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .mute-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+    font-size: 0.95rem;
+    color: var(--muted);
+  }
+  input[type="checkbox"] { width: 20px; height: 20px; }
+
+  button, .source-btn { cursor: pointer; }
+  button:disabled, .source-btn:disabled { opacity: 0.5; }
+</style>
+</head>
+<body>
+
+<div id="banner">daemon unreachable — retrying…</div>
+
+<div class="card">
+  <div id="track-title">—</div>
+  <div id="track-sub">&nbsp;</div>
+  <div id="status-row"><span class="dot" id="status-dot"></span><span id="status-text">—</span></div>
+</div>
+
+<h1>Sources</h1>
+<div id="sources"></div>
+<div id="sources-empty">no sources registered</div>
+
+<h1>Transport</h1>
+<div class="card transport">
+  <button id="btn-previous" title="Previous">⏮</button>
+  <button id="btn-play" title="Play">▶</button>
+  <button id="btn-pause" title="Pause">⏸</button>
+  <button id="btn-stop" title="Stop">⏹</button>
+  <button id="btn-next" title="Next">⏭</button>
+</div>
+
+<h1>Volume</h1>
+<div class="card">
+  <div class="volume-row">
+    <input type="range" id="volume" min="0" max="100" step="1" value="0">
+    <span id="volume-label">0%</span>
+  </div>
+  <label class="mute-row">
+    <input type="checkbox" id="muted">
+    Muted
+  </label>
+</div>
+
+<script>
+"use strict";
+
+// One self-contained page: no build step, no CDN. Polls /api/status every
+// second per the plan, rather than a WebSocket — this is a diagnostic
+// surface for the MVP, not a product.
+const POLL_MS = 1000;
+
+const el = (id) => document.getElementById(id);
+const banner = el("banner");
+
+let volumeSliderBeingDragged = false;
+
+function setBanner(show) {
+  banner.classList.toggle("show", show);
+}
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) {
+    let message = response.statusText;
+    try {
+      const body = await response.json();
+      if (body && body.error) message = body.error;
+    } catch (_) { /* body wasn't JSON; keep statusText */ }
+    throw new Error(`${response.status}: ${message}`);
+  }
+  const text = await response.text();
+  return text ? JSON.parse(text) : null;
+}
+
+function renderStatus(status) {
+  el("track-title").textContent = status.track.title || status.track.artist || "Nothing playing";
+  const bits = [];
+  if (status.track.title && status.track.artist) bits.push(status.track.artist);
+  if (status.track.album) bits.push(status.track.album);
+  if (status.track.live) bits.push("live");
+  else if (status.track.duration_ms != null) bits.push(formatDuration(status.track.duration_ms));
+  el("track-sub").textContent = bits.length ? bits.join(" · ") : " ";
+
+  el("status-text").textContent = status.active_source
+    ? `${status.status} · ${status.active_source}`
+    : status.status;
+  const dot = el("status-dot");
+  dot.className = "dot " + (status.status === "playing" ? "playing" : status.status === "buffering" ? "buffering" : "");
+
+  if (!volumeSliderBeingDragged) {
+    el("volume").value = status.volume_percent;
+    el("volume-label").textContent = `${status.volume_percent}%`;
+  }
+  el("muted").checked = status.muted;
+}
+
+function formatDuration(ms) {
+  const totalSeconds = Math.round(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function renderSources(sources, activateInFlight) {
+  const container = el("sources");
+  container.innerHTML = "";
+  el("sources-empty").style.display = sources.length ? "none" : "block";
+  for (const source of sources) {
+    const button = document.createElement("button");
+    button.className = "source-btn" + (source.active ? " active" : "");
+    button.disabled = activateInFlight;
+    button.innerHTML = `<span>${escapeHtml(source.display_name)}</span><span class="mark">●</span>`;
+    button.addEventListener("click", () => activateSource(source.id));
+    container.appendChild(button);
+  }
+}
+
+function escapeHtml(text) {
+  const div = document.createElement("div");
+  div.textContent = text;
+  return div.innerHTML;
+}
+
+async function activateSource(id) {
+  try {
+    await api(`/api/sources/${encodeURIComponent(id)}/activate`, { method: "POST" });
+    setBanner(false);
+  } catch (err) {
+    console.error(err);
+  } finally {
+    refresh();
+  }
+}
+
+async function transport(action) {
+  try {
+    await api(`/api/${action}`, { method: "POST" });
+    setBanner(false);
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function refresh() {
+  try {
+    const [status, sources] = await Promise.all([
+      api("/api/status"),
+      api("/api/sources"),
+    ]);
+    setBanner(false);
+    renderStatus(status);
+    renderSources(sources, false);
+  } catch (err) {
+    setBanner(true);
+  }
+}
+
+el("btn-play").addEventListener("click", () => transport("play"));
+el("btn-pause").addEventListener("click", () => transport("pause"));
+el("btn-stop").addEventListener("click", () => transport("stop"));
+el("btn-next").addEventListener("click", () => transport("next"));
+el("btn-previous").addEventListener("click", () => transport("previous"));
+
+const volumeSlider = el("volume");
+volumeSlider.addEventListener("input", () => {
+  volumeSliderBeingDragged = true;
+  el("volume-label").textContent = `${volumeSlider.value}%`;
+});
+volumeSlider.addEventListener("change", async () => {
+  try {
+    await api("/api/volume", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ percent: Number(volumeSlider.value) }),
+    });
+  } catch (err) {
+    console.error(err);
+  } finally {
+    volumeSliderBeingDragged = false;
+  }
+});
+
+el("muted").addEventListener("change", async (event) => {
+  try {
+    await api("/api/muted", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ muted: event.target.checked }),
+    });
+  } catch (err) {
+    console.error(err);
+  }
+});
+
+refresh();
+setInterval(refresh, POLL_MS);
+</script>
+</body>
+</html>
