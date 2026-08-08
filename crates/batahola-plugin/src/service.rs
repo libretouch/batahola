@@ -207,40 +207,73 @@ pub(crate) async fn serve(
         )
         .await?;
 
-    // The daemon may not be up yet, and on an appliance it may restart under
-    // us. Retrying is the normal path, not an error path.
-    let mut attempt = 0u32;
-    let context = loop {
-        match register(&config, &connection, &handler).await {
-            Ok(context) => break context,
-            Err(err) => {
-                let delay = config.backoff(attempt);
-                tracing::warn!(%err, ?delay, attempt, "registration failed, retrying");
-                tokio::time::sleep(delay).await;
-                attempt = attempt.saturating_add(1);
+    let mut shutdown = Box::pin(shutdown_signal());
+
+    loop {
+        // The daemon may not be up yet, and on an appliance it may restart under
+        // us. Retrying is the normal path, not an error path.
+        let mut attempt = 0u32;
+        let context = loop {
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                result = register(&config, &connection, &handler) => {
+                    match result {
+                        Ok(context) => break context,
+                        Err(err) => {
+                            let delay = config.backoff(attempt);
+                            tracing::warn!(%err, ?delay, attempt, "registration failed, retrying");
+                            tokio::time::sleep(delay).await;
+                            attempt = attempt.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        };
+
+        // Hand the handler its way back into the daemon before serving. Anything
+        // the plugin volunteers — a device appearing, metadata arriving — is
+        // pushed from a task it spawns here, not from a daemon-initiated call.
+        handler.started(context.clone()).await;
+
+        // Wait for either shutdown or daemon disappearance.
+        tokio::select! {
+            _ = &mut shutdown => {
+                tracing::info!(plugin = %config.id, "shutting down");
+
+                // Best-effort: the daemon also reaps plugins that vanish, so a failure
+                // here costs a timeout rather than correctness.
+                if let Err(err) = DaemonProxy::new(&connection)
+                    .await?
+                    .unregister(context.plugin_id().as_str())
+                    .await
+                {
+                    tracing::debug!(%err, "clean unregister failed");
+                }
+
+                return Ok(());
+            }
+            _ = wait_for_daemon_exit(&connection) => {
+                tracing::info!(plugin = %config.id, "daemon disappeared, will re-register");
             }
         }
-    };
-
-    // Hand the handler its way back into the daemon before serving. Anything
-    // the plugin volunteers — a device appearing, metadata arriving — is
-    // pushed from a task it spawns here, not from a daemon-initiated call.
-    handler.started(context.clone()).await;
-
-    shutdown_signal().await;
-    tracing::info!(plugin = %config.id, "shutting down");
-
-    // Best-effort: the daemon also reaps plugins that vanish, so a failure
-    // here costs a timeout rather than correctness.
-    if let Err(err) = DaemonProxy::new(&connection)
-        .await?
-        .unregister(context.plugin_id().as_str())
-        .await
-    {
-        tracing::debug!(%err, "clean unregister failed");
     }
+}
 
-    Ok(())
+/// Wait for the daemon service to disappear from the bus by polling.
+async fn wait_for_daemon_exit(connection: &Connection) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        match DaemonProxy::new(connection).await {
+            Ok(_daemon) => {
+                // Daemon still exists; we'll check again later.
+            }
+            Err(_) => {
+                tracing::debug!("daemon disappeared or became unreachable");
+                return;
+            }
+        }
+    }
 }
 
 async fn shutdown_signal() {
