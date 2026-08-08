@@ -1,0 +1,29 @@
+[package]
+name = "batahola-audio"
+description = "Audio graph policy and backends for Batahola"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["null"]
+# The production backend: wires plugin nodes into a PipeWire graph.
+pipewire-backend = ["dep:pipewire"]
+# A backend that accepts every operation and produces no sound. Used by tests
+# and by `batahola-daemon --audio null` for development on a workstation.
+null = []
+
+[dependencies]
+batahola-core = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+pipewire = { workspace = true, optional = true }
+
+[dev-dependencies]
+toml = { workspace = true }
+
+[lints]
+workspace = true

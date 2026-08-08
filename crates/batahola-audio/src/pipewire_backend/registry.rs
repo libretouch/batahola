@@ -1,0 +1,189 @@
+//! Pure bookkeeping for the PipeWire node registry.
+//!
+//! Two jobs: keep a node id -> properties map (so the backend can log what a
+//! node advertised, and Bluetooth/aux can be told), and resolve or queue
+//! property-match queries against it (needed by
+//! [`super::PipewireBackend::resolve_node`]). Kept free of any PipeWire types
+//! so it can be exercised without a running server.
+
+use std::collections::BTreeMap;
+
+/// A property bag, either reported by the registry or supplied as a match
+/// query.
+pub type PropertyMap = BTreeMap<String, String>;
+
+/// Node id -> properties, plus outstanding match queries waiting for a node
+/// that has not appeared yet.
+#[derive(Debug, Default)]
+pub struct NodeRegistry {
+    nodes: BTreeMap<u32, PropertyMap>,
+    pending: Vec<PropertyMap>,
+    newly_matched: Vec<(PropertyMap, u32)>,
+}
+
+impl NodeRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a node appearing. Satisfies any pending match queries this
+    /// node now answers, moving them to [`Self::take_newly_matched`].
+    pub fn add_node(&mut self, id: u32, props: PropertyMap) {
+        let (matched, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|query| properties_match(&props, query));
+        self.pending = pending;
+        self.newly_matched
+            .extend(matched.into_iter().map(|query| (query, id)));
+        self.nodes.insert(id, props);
+    }
+
+    /// Forget a node that left the registry.
+    pub fn remove_node(&mut self, id: u32) {
+        self.nodes.remove(&id);
+    }
+
+    /// The properties last recorded for `id`, if it is still present.
+    #[must_use]
+    pub fn props(&self, id: u32) -> Option<&PropertyMap> {
+        self.nodes.get(&id)
+    }
+
+    /// Resolve `query` against nodes currently known. If nothing matches yet,
+    /// the query is remembered so a node arriving later is reported through
+    /// [`Self::take_newly_matched`].
+    pub fn resolve(&mut self, query: &PropertyMap) -> Option<u32> {
+        if let Some(id) = find_matching_node(&self.nodes, query) {
+            return Some(id);
+        }
+        self.pending.push(query.clone());
+        None
+    }
+
+    /// Drain queries that matched a node which appeared after they were
+    /// registered via [`Self::resolve`].
+    pub fn take_newly_matched(&mut self) -> Vec<(PropertyMap, u32)> {
+        std::mem::take(&mut self.newly_matched)
+    }
+}
+
+/// Whether every property in `query` is present in `props` with an equal
+/// value. An empty query matches nothing — a match must name at least one
+/// property, or every node on the bus would resolve.
+#[must_use]
+pub fn properties_match(props: &PropertyMap, query: &PropertyMap) -> bool {
+    !query.is_empty() && query.iter().all(|(k, v)| props.get(k) == Some(v))
+}
+
+/// The lowest-id node whose properties satisfy every entry in `query`.
+///
+/// Deterministic when several nodes match: PipeWire hands out ids in
+/// creation order, and `nodes` is keyed by id, so iteration order already
+/// favours the oldest surviving match.
+#[must_use]
+pub fn find_matching_node(nodes: &BTreeMap<u32, PropertyMap>, query: &PropertyMap) -> Option<u32> {
+    nodes
+        .iter()
+        .find(|(_, props)| properties_match(props, query))
+        .map(|(id, _)| *id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn props(pairs: &[(&str, &str)]) -> PropertyMap {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn all_supplied_properties_must_match() {
+        let nodes = BTreeMap::from([(
+            1,
+            props(&[
+                ("media.class", "Audio/Source"),
+                ("api.bluez5.address", "AA:BB"),
+            ]),
+        )]);
+        let query = props(&[
+            ("media.class", "Audio/Source"),
+            ("api.bluez5.address", "AA:BB"),
+        ]);
+        assert_eq!(find_matching_node(&nodes, &query), Some(1));
+    }
+
+    #[test]
+    fn a_partial_match_is_not_a_match() {
+        let nodes = BTreeMap::from([(1, props(&[("media.class", "Audio/Source")]))]);
+        let query = props(&[
+            ("media.class", "Audio/Source"),
+            ("api.bluez5.address", "AA:BB"),
+        ]);
+        assert_eq!(find_matching_node(&nodes, &query), None);
+    }
+
+    #[test]
+    fn an_empty_query_matches_nothing() {
+        let nodes = BTreeMap::from([(1, props(&[("media.class", "Audio/Source")]))]);
+        assert_eq!(find_matching_node(&nodes, &PropertyMap::new()), None);
+    }
+
+    #[test]
+    fn the_lowest_id_wins_when_several_nodes_match() {
+        let query = props(&[("media.class", "Audio/Source")]);
+        let nodes = BTreeMap::from([
+            (7, props(&[("media.class", "Audio/Source")])),
+            (3, props(&[("media.class", "Audio/Source")])),
+        ]);
+        assert_eq!(find_matching_node(&nodes, &query), Some(3));
+    }
+
+    #[test]
+    fn resolving_before_the_node_exists_registers_a_pending_query() {
+        let mut registry = NodeRegistry::new();
+        let query = props(&[("api.bluez5.address", "AA:BB")]);
+        assert_eq!(registry.resolve(&query), None);
+        assert!(registry.take_newly_matched().is_empty());
+
+        registry.add_node(9, props(&[("api.bluez5.address", "AA:BB")]));
+
+        assert_eq!(registry.take_newly_matched(), vec![(query, 9)]);
+    }
+
+    #[test]
+    fn take_newly_matched_drains_and_does_not_repeat() {
+        let mut registry = NodeRegistry::new();
+        let query = props(&[("api.bluez5.address", "AA:BB")]);
+        registry.resolve(&query);
+        registry.add_node(9, props(&[("api.bluez5.address", "AA:BB")]));
+
+        assert_eq!(registry.take_newly_matched().len(), 1);
+        assert!(registry.take_newly_matched().is_empty());
+    }
+
+    #[test]
+    fn a_node_present_when_resolve_is_called_answers_immediately() {
+        let mut registry = NodeRegistry::new();
+        registry.add_node(9, props(&[("api.bluez5.address", "AA:BB")]));
+
+        let query = props(&[("api.bluez5.address", "AA:BB")]);
+        assert_eq!(registry.resolve(&query), Some(9));
+        // Nothing was pending, so nothing should show up as newly matched.
+        assert!(registry.take_newly_matched().is_empty());
+    }
+
+    #[test]
+    fn removing_a_node_forgets_its_properties() {
+        let mut registry = NodeRegistry::new();
+        registry.add_node(9, props(&[("api.bluez5.address", "AA:BB")]));
+        registry.remove_node(9);
+
+        assert_eq!(registry.props(9), None);
+        let query = props(&[("api.bluez5.address", "AA:BB")]);
+        assert_eq!(registry.resolve(&query), None);
+    }
+}

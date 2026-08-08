@@ -1,0 +1,832 @@
+//! The PipeWire backend.
+//!
+//! # Intended graph
+//!
+//! ```text
+//!   plugin node ─┐
+//!   plugin node ─┼─> [adapter/resampler per link] ─> filter-chain ─> ALSA sink
+//!   aux capture ─┘        (mode from plan_resampling)   (vol/EQ)      (driver)
+//! ```
+//!
+//! # Status
+//!
+//! `pipewire-rs` is callback-driven around its own main loop and is not
+//! `Send`, so it runs on a dedicated OS thread that owns the `MainLoop`,
+//! `Context`, `Core`, and `Registry`. [`PipewireBackend`] is a handle: every
+//! [`AudioBackend`] method sends a command down a [`pipewire::channel`] (which
+//! wakes the loop, unlike a plain `std::sync::mpsc`) and blocks on a reply
+//! with a two-second timeout, so a wedged audio thread cannot wedge the whole
+//! daemon.
+//!
+//! What is implemented, in the priority order from the plan:
+//!
+//! 1. **Connect and resolve the sink** — done, with a known simplification:
+//!    this backend *finds* an existing `Audio/Sink` node rather than creating
+//!    one. When `config.device` is empty it takes the first `Audio/Sink` it
+//!    sees, because reading the session manager's `default.audio.sink`
+//!    metadata is not implemented. [`crate::pipewire_backend::sink_properties`]
+//!    (frozen, tested) describes properties for a sink *created* by this
+//!    process; nothing here calls `create_object` with them, so on a system
+//!    with no session-managed ALSA sink already up, connecting will fail with
+//!    "no PipeWire sink found". Getting an ALSA sink node created via the
+//!    `adapter` factory correctly is real, untested work this pass did not
+//!    attempt — see the workstream report.
+//! 2. **Track the registry** — done. Every node's properties are logged at
+//!    `debug` on first sight (see [`on_global`]) and kept in
+//!    [`registry::NodeRegistry`].
+//! 3. **Link and unlink** — done. Ports are paired by `audio.channel` with a
+//!    positional fallback (see [`ports::pair_ports`]); `detach` is idempotent.
+//! 4. **Gain** — done. `channelVolumes` is built as a POD in [`gain`] and
+//!    applied with `Node::set_param`.
+//! 5. **Match resolution** — done, as an inherent method (see
+//!    [`AudioBackend::resolve_node`]).
+//!
+//! Everything that touches PipeWire objects lives in this thread-only shell
+//! and is not unit tested — it cannot be without a running server. The parts
+//! that matter (port pairing, match resolution, the gain POD, the
+//! reply-timeout) are pulled out into plain-data free functions in the
+//! sibling modules and tested there.
+
+mod gain;
+mod ports;
+mod registry;
+mod sink;
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    thread,
+    time::Duration,
+};
+
+use pipewire::{
+    context::ContextRc,
+    core::{CoreRc, PW_ID_CORE},
+    link::Link,
+    main_loop::MainLoopRc,
+    node::Node,
+    registry::{GlobalObject, RegistryRc},
+    spa::{param::ParamType, pod::Pod, utils::dict::DictRef},
+    types::ObjectType,
+};
+
+use batahola_core::{Error, Result, SampleRate, StreamFormat, Volume};
+
+use crate::{
+    backend::{AudioBackend, NodeId, StreamHandle},
+    config::SinkConfig,
+    resample::{explain, plan_resampling},
+};
+use ports::{PairingStrategy, PortInfo, pair_ports};
+use registry::{NodeRegistry, PropertyMap};
+use sink::is_target_sink;
+
+/// How long a trait method waits for the audio thread to reply before giving
+/// up. Generous enough for a graph edit, short enough that a wedged thread
+/// cannot wedge the daemon.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A command sent from a [`PipewireBackend`] handle to its audio thread.
+enum Command {
+    Attach {
+        node: NodeId,
+        format: StreamFormat,
+        reply: mpsc::Sender<Result<StreamHandle>>,
+    },
+    Detach {
+        handle: StreamHandle,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    SetMasterVolume {
+        volume: Volume,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    SetNodeGain {
+        node: NodeId,
+        gain: f32,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    Shutdown,
+}
+
+/// Wait for a reply, converting a timeout into [`Error::Audio`] instead of
+/// hanging the caller forever.
+fn wait_for_reply<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<T> {
+    rx.recv_timeout(timeout)
+        .map_err(|_| Error::Audio("pipewire backend did not respond in time".into()))
+}
+
+/// Lock a registry mutex, recovering from poisoning rather than propagating
+/// a panic from the audio thread into every subsequent call.
+fn lock_registry(registry: &Mutex<NodeRegistry>) -> MutexGuard<'_, NodeRegistry> {
+    registry.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A live handle to a PipeWire graph, driven from a dedicated thread.
+///
+/// Cloning is deliberately not supported: the thread and its command channel
+/// are owned by exactly one handle, dropped together.
+pub struct PipewireBackend {
+    rate: SampleRate,
+    node_registry: Arc<Mutex<NodeRegistry>>,
+    attached: Mutex<Vec<StreamHandle>>,
+    commands: pipewire::channel::Sender<Command>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for PipewireBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipewireBackend")
+            .field("rate", &self.rate)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PipewireBackend {
+    /// Connect to PipeWire and resolve the sink, blocking until the audio
+    /// thread reports success or [`COMMAND_TIMEOUT`] elapses.
+    pub fn new(config: &SinkConfig) -> Result<Self> {
+        let node_registry = Arc::new(Mutex::new(NodeRegistry::new()));
+        let (commands, cmd_rx) = pipewire::channel::channel::<Command>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<SampleRate>>();
+
+        let thread_registry = Arc::clone(&node_registry);
+        let device = config.device.clone();
+        let rate_hz = config.rate_hz;
+        let force_rate = config.force_rate;
+
+        let thread = thread::Builder::new()
+            .name("pipewire-backend".into())
+            .spawn(move || {
+                run(
+                    &device,
+                    rate_hz,
+                    force_rate,
+                    &thread_registry,
+                    cmd_rx,
+                    &ready_tx,
+                );
+            })
+            .map_err(|err| Error::Audio(format!("failed to spawn the PipeWire thread: {err}")))?;
+
+        let rate = wait_for_reply(&ready_rx, COMMAND_TIMEOUT)?;
+        let rate = match rate {
+            Ok(rate) => rate,
+            Err(err) => {
+                let _ = thread.join();
+                return Err(err);
+            }
+        };
+
+        Ok(Self {
+            rate,
+            node_registry,
+            attached: Mutex::new(Vec::new()),
+            commands,
+            thread: Some(thread),
+        })
+    }
+
+    fn send(&self, command: Command) -> Result<()> {
+        self.commands
+            .send(command)
+            .map_err(|_| Error::Audio("the pipewire backend thread is gone".into()))
+    }
+
+    /// Properties for the ALSA sink node.
+    ///
+    /// Split out because it is pure and testable without a running PipeWire.
+    #[must_use]
+    pub fn sink_properties(config: &SinkConfig) -> Vec<(String, String)> {
+        let mut props = vec![
+            ("media.class".to_owned(), "Audio/Sink".to_owned()),
+            ("node.name".to_owned(), "batahola.sink".to_owned()),
+            ("node.description".to_owned(), "Batahola Output".to_owned()),
+            ("audio.rate".to_owned(), config.rate_hz.to_string()),
+            (
+                "node.latency".to_owned(),
+                format!("{}/{}", config.quantum_frames, config.rate_hz),
+            ),
+        ];
+
+        if config.force_rate {
+            // Both are needed: `allowed-rates` stops the graph offering
+            // anything else, `force-rate` stops it switching away.
+            props.push(("audio.allowed-rates".to_owned(), config.rate_hz.to_string()));
+            props.push(("node.force-rate".to_owned(), config.rate_hz.to_string()));
+        }
+
+        if !config.device.is_empty() {
+            props.push(("api.alsa.path".to_owned(), config.device.clone()));
+        }
+
+        props
+    }
+}
+
+impl Drop for PipewireBackend {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl AudioBackend for PipewireBackend {
+    fn sink_rate(&self) -> SampleRate {
+        self.rate
+    }
+
+    /// Resolve against nodes seen so far. A query that matches nothing yet is
+    /// remembered, so a node appearing later — a phone connecting — surfaces
+    /// through [`AudioBackend::take_newly_matched`] instead of being missed.
+    fn resolve_node(&self, properties: &BTreeMap<String, String>) -> Option<NodeId> {
+        lock_registry(&self.node_registry)
+            .resolve(properties)
+            .map(NodeId)
+    }
+
+    fn take_newly_matched(&self) -> Vec<(BTreeMap<String, String>, NodeId)> {
+        lock_registry(&self.node_registry)
+            .take_newly_matched()
+            .into_iter()
+            .map(|(query, id)| (query, NodeId(id)))
+            .collect()
+    }
+
+    fn attach(&mut self, node: NodeId, format: StreamFormat) -> Result<StreamHandle> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::Attach {
+            node,
+            format,
+            reply,
+        })?;
+        let handle = wait_for_reply(&rx, COMMAND_TIMEOUT)??;
+
+        let mut attached = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+        attached.retain(|h| h.node != node);
+        attached.push(handle);
+        Ok(handle)
+    }
+
+    fn detach(&mut self, handle: StreamHandle) -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::Detach { handle, reply })?;
+        wait_for_reply(&rx, COMMAND_TIMEOUT)??;
+
+        self.attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|h| h.node != handle.node);
+        Ok(())
+    }
+
+    fn set_master_volume(&mut self, volume: Volume) -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::SetMasterVolume { volume, reply })?;
+        wait_for_reply(&rx, COMMAND_TIMEOUT)?
+    }
+
+    fn set_node_gain(&mut self, node: NodeId, gain: f32) -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::SetNodeGain { node, gain, reply })?;
+        wait_for_reply(&rx, COMMAND_TIMEOUT)?
+    }
+
+    fn attached(&self) -> Vec<StreamHandle> {
+        self.attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The audio thread. Not unit tested — it cannot be without a running
+// PipeWire server. Kept thin: every decision it makes calls into a pure
+// function above that *is* tested.
+// ---------------------------------------------------------------------------
+
+/// A port as tracked locally by the audio thread.
+struct PortRecord {
+    id: u32,
+    node_id: u32,
+    direction: Option<String>,
+    channel: Option<String>,
+}
+
+/// State touched only from the audio thread — never shared, so plain
+/// `Rc`/`RefCell` is enough.
+#[derive(Default)]
+struct ThreadLocalState {
+    sink_node_id: Option<u32>,
+    link_factory: Option<String>,
+    node_proxies: BTreeMap<u32, Node>,
+    ports: BTreeMap<u32, PortRecord>,
+    links: BTreeMap<u32, Vec<Link>>,
+    channel_counts: BTreeMap<u32, usize>,
+}
+
+fn dict_to_map(props: Option<&DictRef>) -> PropertyMap {
+    props
+        .map(|dict| {
+            dict.iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn on_global(
+    global: &GlobalObject<&DictRef>,
+    registry_rc: &RegistryRc,
+    state: &Rc<RefCell<ThreadLocalState>>,
+    node_registry: &Arc<Mutex<NodeRegistry>>,
+    device: &str,
+) {
+    match global.type_ {
+        ObjectType::Node => {
+            let props = dict_to_map(global.props);
+            tracing::debug!(node = global.id, ?props, "pipewire node discovered");
+            lock_registry(node_registry).add_node(global.id, props.clone());
+
+            let node_proxy = registry_rc.bind::<Node, _>(global).ok();
+
+            let mut state = state.borrow_mut();
+            if state.sink_node_id.is_none() && is_target_sink(&props, device) {
+                tracing::info!(node = global.id, ?props, "resolved sink node");
+                state.sink_node_id = Some(global.id);
+            }
+            if let Some(node_proxy) = node_proxy {
+                state.node_proxies.insert(global.id, node_proxy);
+            }
+        }
+        ObjectType::Port => {
+            let props = dict_to_map(global.props);
+            let record = PortRecord {
+                id: global.id,
+                node_id: props
+                    .get("node.id")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(u32::MAX),
+                direction: props.get("port.direction").cloned(),
+                channel: props.get("audio.channel").cloned(),
+            };
+            state.borrow_mut().ports.insert(global.id, record);
+        }
+        ObjectType::Factory => {
+            let props = dict_to_map(global.props);
+            if props.get("factory.type.name").map(String::as_str) == Some(ObjectType::Link.to_str())
+                && let Some(name) = props.get("factory.name")
+            {
+                tracing::debug!(factory = %name, "found the PipeWire link factory");
+                state.borrow_mut().link_factory = Some(name.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn on_global_remove(
+    id: u32,
+    state: &Rc<RefCell<ThreadLocalState>>,
+    node_registry: &Arc<Mutex<NodeRegistry>>,
+) {
+    lock_registry(node_registry).remove_node(id);
+
+    let mut state = state.borrow_mut();
+    state.node_proxies.remove(&id);
+    state.ports.remove(&id);
+    state.links.remove(&id);
+    state.channel_counts.remove(&id);
+    if state.sink_node_id == Some(id) {
+        tracing::warn!(node = id, "the resolved sink node disappeared");
+        state.sink_node_id = None;
+    }
+}
+
+/// Block until the initial burst of registry events (everything that existed
+/// before we connected) has been delivered.
+fn do_roundtrip(main_loop: &MainLoopRc, core: &CoreRc) {
+    let Ok(pending) = core.sync(0) else { return };
+
+    let done = Rc::new(Cell::new(false));
+    let done_for_listener = Rc::clone(&done);
+    let main_loop_for_listener = main_loop.clone();
+    let _listener = core
+        .add_listener_local()
+        .done(move |id, seq| {
+            if id == PW_ID_CORE && seq == pending {
+                done_for_listener.set(true);
+                main_loop_for_listener.quit();
+            }
+        })
+        .register();
+
+    while !done.get() {
+        main_loop.run();
+    }
+}
+
+fn create_link(
+    core: &CoreRc,
+    factory: &str,
+    source_node: u32,
+    sink_node: u32,
+    pair: ports::PortPairing,
+) -> Option<Link> {
+    let props = pipewire::properties::properties! {
+        "link.output.node" => source_node.to_string(),
+        "link.output.port" => pair.source.to_string(),
+        "link.input.node" => sink_node.to_string(),
+        "link.input.port" => pair.sink.to_string(),
+        "object.linger" => "1"
+    };
+    match core.create_object::<Link>(factory, &props) {
+        Ok(link) => Some(link),
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                source = pair.source,
+                sink = pair.sink,
+                "failed to create a link"
+            );
+            None
+        }
+    }
+}
+
+fn destroy_links(core: &CoreRc, state: &Rc<RefCell<ThreadLocalState>>, node_id: u32) {
+    let links = state.borrow_mut().links.remove(&node_id);
+    if let Some(links) = links {
+        for link in links {
+            let _ = core.destroy_object(link);
+        }
+    }
+    state.borrow_mut().channel_counts.remove(&node_id);
+}
+
+fn attach_node(
+    core: &CoreRc,
+    state: &Rc<RefCell<ThreadLocalState>>,
+    node: NodeId,
+    format: StreamFormat,
+    sink_rate: SampleRate,
+) -> Result<StreamHandle> {
+    let mode = plan_resampling(&format, sink_rate);
+    tracing::info!(node = node.0, plan = %explain(&format, sink_rate), "attaching node");
+
+    // Reattaching a node replaces whatever it was previously linked to.
+    destroy_links(core, state, node.0);
+
+    let (source_ports, sink_ports, factory, sink_id) = {
+        let state = state.borrow();
+        let Some(sink_id) = state.sink_node_id else {
+            return Err(Error::Audio("no sink resolved yet".into()));
+        };
+        let source_ports: Vec<PortInfo> = state
+            .ports
+            .values()
+            .filter(|p| p.node_id == node.0 && p.direction.as_deref() == Some("out"))
+            .map(|p| PortInfo::new(p.id, p.channel.clone()))
+            .collect();
+        let sink_ports: Vec<PortInfo> = state
+            .ports
+            .values()
+            .filter(|p| p.node_id == sink_id && p.direction.as_deref() == Some("in"))
+            .map(|p| PortInfo::new(p.id, p.channel.clone()))
+            .collect();
+        (
+            source_ports,
+            sink_ports,
+            state.link_factory.clone(),
+            sink_id,
+        )
+    };
+
+    if source_ports.is_empty() || sink_ports.is_empty() {
+        return Err(Error::Audio(format!(
+            "node {} or the sink currently has no ports to link (source has {}, sink has {})",
+            node.0,
+            source_ports.len(),
+            sink_ports.len()
+        )));
+    }
+
+    let Some(factory) = factory else {
+        return Err(Error::Audio(
+            "no PipeWire link factory found on this session".into(),
+        ));
+    };
+
+    let (pairs, strategy) = pair_ports(&source_ports, &sink_ports);
+    if strategy == PairingStrategy::Positional {
+        tracing::warn!(
+            node = node.0,
+            "ports did not report audio.channel; fell back to positional pairing"
+        );
+    }
+    if pairs.is_empty() {
+        return Err(Error::Audio(format!(
+            "node {} has no ports that pair with the sink",
+            node.0
+        )));
+    }
+
+    let links: Vec<Link> = pairs
+        .iter()
+        .filter_map(|pair| create_link(core, &factory, node.0, sink_id, *pair))
+        .collect();
+    if links.len() != pairs.len() {
+        tracing::warn!(
+            node = node.0,
+            requested = pairs.len(),
+            created = links.len(),
+            "not every planned link could be created"
+        );
+    }
+
+    let mut state = state.borrow_mut();
+    state.links.insert(node.0, links);
+    state
+        .channel_counts
+        .insert(node.0, usize::from(format.channels.count()));
+
+    Ok(StreamHandle { node, mode })
+}
+
+// Idempotent: a node whose plugin already crashed just has no links left to
+// destroy, which is not an error the daemon should hear about — so this
+// never fails and the caller always replies `Ok(())`.
+fn detach_node(core: &CoreRc, state: &Rc<RefCell<ThreadLocalState>>, handle: StreamHandle) {
+    destroy_links(core, state, handle.node.0);
+}
+
+fn set_gain_on(
+    state: &Rc<RefCell<ThreadLocalState>>,
+    node_id: u32,
+    gain: f32,
+    channels: usize,
+) -> Result<()> {
+    let state = state.borrow();
+    let proxy = state
+        .node_proxies
+        .get(&node_id)
+        .ok_or_else(|| Error::Audio(format!("node {node_id} is not known to the backend")))?;
+
+    let bytes = gain::channel_volumes_pod(gain, channels);
+    let pod = Pod::from_bytes(&bytes)
+        .ok_or_else(|| Error::Audio("failed to build the gain pod".into()))?;
+    proxy.set_param(ParamType::Props, 0, pod);
+    Ok(())
+}
+
+fn handle_command(
+    cmd: Command,
+    main_loop: &MainLoopRc,
+    core: &CoreRc,
+    state: &Rc<RefCell<ThreadLocalState>>,
+    sink_rate: SampleRate,
+) {
+    match cmd {
+        Command::Attach {
+            node,
+            format,
+            reply,
+        } => {
+            let _ = reply.send(attach_node(core, state, node, format, sink_rate));
+        }
+        Command::Detach { handle, reply } => {
+            detach_node(core, state, handle);
+            let _ = reply.send(Ok(()));
+        }
+        Command::SetMasterVolume { volume, reply } => {
+            let sink_id = state.borrow().sink_node_id;
+            let result = sink_id.map_or_else(
+                || Err(Error::Audio("no sink resolved yet".into())),
+                |id| set_gain_on(state, id, volume.get(), 2),
+            );
+            let _ = reply.send(result);
+        }
+        Command::SetNodeGain { node, gain, reply } => {
+            let channels = state
+                .borrow()
+                .channel_counts
+                .get(&node.0)
+                .copied()
+                .unwrap_or(2);
+            let _ = reply.send(set_gain_on(state, node.0, gain, channels));
+        }
+        Command::Shutdown => main_loop.quit(),
+    }
+}
+
+fn connect(
+    device: &str,
+    rate_hz: u32,
+    force_rate: bool,
+    node_registry: &Arc<Mutex<NodeRegistry>>,
+) -> Result<(
+    MainLoopRc,
+    CoreRc,
+    Rc<RefCell<ThreadLocalState>>,
+    SampleRate,
+)> {
+    pipewire::init();
+
+    let main_loop = MainLoopRc::new(None)
+        .map_err(|err| Error::Audio(format!("failed to create the PipeWire main loop: {err}")))?;
+    let context = ContextRc::new(&main_loop, None)
+        .map_err(|err| Error::Audio(format!("failed to create the PipeWire context: {err}")))?;
+    let core = context
+        .connect_rc(None)
+        .map_err(|err| Error::Audio(format!("failed to connect to PipeWire: {err}")))?;
+    let registry_rc = core
+        .get_registry_rc()
+        .map_err(|err| Error::Audio(format!("failed to get the PipeWire registry: {err}")))?;
+
+    let state = Rc::new(RefCell::new(ThreadLocalState::default()));
+
+    let listener_state = Rc::clone(&state);
+    let listener_registry_rc = registry_rc.clone();
+    let listener_node_registry = Arc::clone(node_registry);
+    let listener_device = device.to_owned();
+    let remove_state = Rc::clone(&state);
+    let remove_node_registry = Arc::clone(node_registry);
+    let _registry_listener = registry_rc
+        .add_listener_local()
+        .global(move |global| {
+            on_global(
+                global,
+                &listener_registry_rc,
+                &listener_state,
+                &listener_node_registry,
+                &listener_device,
+            );
+        })
+        .global_remove(move |id| {
+            on_global_remove(id, &remove_state, &remove_node_registry);
+        })
+        .register();
+
+    do_roundtrip(&main_loop, &core);
+
+    let sink_id = state.borrow().sink_node_id;
+    let Some(sink_id) = sink_id else {
+        return Err(Error::Audio(format!(
+            "no PipeWire sink found{}",
+            if device.is_empty() {
+                String::new()
+            } else {
+                format!(" matching device `{device}`")
+            }
+        )));
+    };
+
+    let configured_rate = SampleRate::new(rate_hz)?;
+    let actual_rate = lock_registry(node_registry)
+        .props(sink_id)
+        .and_then(|props| props.get("audio.rate"))
+        .and_then(|value| value.parse::<u32>().ok())
+        .and_then(|hz| SampleRate::new(hz).ok());
+
+    let sink_rate = actual_rate.unwrap_or_else(|| {
+        tracing::warn!(
+            configured_hz = rate_hz,
+            "could not read the sink's actual rate from its properties; assuming the configured rate"
+        );
+        configured_rate
+    });
+
+    if force_rate && sink_rate != configured_rate {
+        // A silent mismatch here is a pitch error nobody would attribute to
+        // the right cause, so this is loud on purpose.
+        tracing::warn!(
+            configured_hz = configured_rate.get(),
+            actual_hz = sink_rate.get(),
+            "the sink is not running at the configured rate even though force_rate is set"
+        );
+    }
+
+    Ok((main_loop, core, state, sink_rate))
+}
+
+fn run(
+    device: &str,
+    rate_hz: u32,
+    force_rate: bool,
+    node_registry: &Arc<Mutex<NodeRegistry>>,
+    cmd_rx: pipewire::channel::Receiver<Command>,
+    ready: &mpsc::Sender<Result<SampleRate>>,
+) {
+    match connect(device, rate_hz, force_rate, node_registry) {
+        Ok((main_loop, core, state, sink_rate)) => {
+            if ready.send(Ok(sink_rate)).is_err() {
+                // The caller gave up waiting; nothing left to serve.
+                return;
+            }
+
+            let main_loop_for_cmds = main_loop.clone();
+            let core_for_cmds = core.clone();
+            let cmd_state = Rc::clone(&state);
+            let _cmd_listener = cmd_rx.attach(main_loop.loop_(), move |cmd| {
+                handle_command(
+                    cmd,
+                    &main_loop_for_cmds,
+                    &core_for_cmds,
+                    &cmd_state,
+                    sink_rate,
+                );
+            });
+
+            main_loop.run();
+        }
+        Err(err) => {
+            let _ = ready.send(Err(err));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prop<'a>(props: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        props
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn forced_rate_pins_the_sink_from_both_directions() {
+        let props = PipewireBackend::sink_properties(&SinkConfig::default());
+        assert_eq!(prop(&props, "audio.rate"), Some("46800"));
+        assert_eq!(prop(&props, "audio.allowed-rates"), Some("46800"));
+        assert_eq!(prop(&props, "node.force-rate"), Some("46800"));
+    }
+
+    #[test]
+    fn unforced_rate_leaves_the_graph_free_to_renegotiate() {
+        let config = SinkConfig {
+            force_rate: false,
+            ..SinkConfig::default()
+        };
+        let props = PipewireBackend::sink_properties(&config);
+        assert_eq!(prop(&props, "audio.rate"), Some("46800"));
+        assert!(prop(&props, "node.force-rate").is_none());
+    }
+
+    #[test]
+    fn latency_is_expressed_against_the_configured_rate() {
+        let config = SinkConfig {
+            rate_hz: 96_000,
+            quantum_frames: 512,
+            ..SinkConfig::default()
+        };
+        let props = PipewireBackend::sink_properties(&config);
+        assert_eq!(prop(&props, "node.latency"), Some("512/96000"));
+    }
+
+    #[test]
+    fn an_empty_device_does_not_pin_an_alsa_path() {
+        let props = PipewireBackend::sink_properties(&SinkConfig::default());
+        assert!(prop(&props, "api.alsa.path").is_none());
+    }
+
+    #[test]
+    fn a_reply_that_never_arrives_times_out_rather_than_hanging() {
+        let (_tx, rx) = mpsc::channel::<()>();
+        let result = wait_for_reply(&rx, Duration::from_millis(20));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_prompt_reply_is_returned() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(42).unwrap();
+        assert_eq!(wait_for_reply(&rx, Duration::from_secs(1)).unwrap(), 42);
+    }
+
+    #[test]
+    fn resolve_node_and_take_newly_matched_are_reachable_on_a_fresh_backend_state() {
+        // Exercises the handle-side wiring (Arc<Mutex<NodeRegistry>>) without
+        // a running PipeWire: the registry starts empty, so resolution
+        // simply registers the query as pending.
+        let node_registry = Arc::new(Mutex::new(NodeRegistry::new()));
+        let query = BTreeMap::from([("api.bluez5.address".to_owned(), "AA:BB".to_owned())]);
+
+        assert_eq!(lock_registry(&node_registry).resolve(&query), None);
+        lock_registry(&node_registry).add_node(
+            5,
+            BTreeMap::from([("api.bluez5.address".to_owned(), "AA:BB".to_owned())]),
+        );
+        assert_eq!(
+            lock_registry(&node_registry).take_newly_matched(),
+            vec![(query, 5)]
+        );
+    }
+}
