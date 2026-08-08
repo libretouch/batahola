@@ -22,16 +22,42 @@ Only the third genuinely needs new machinery.
 ## Catalogue is not configuration — it is content
 
 "The available streams" is browsable, potentially large, and often fetched
-rather than configured. Batahola already has the interface for it:
+rather than configured. Batahola has the interface for it:
 
 ```
 Source1.Browse(source_id, path) -> Vec<MetadataMap>
 Source1.Load(source_id, track_id)
+
+Control1.Browse(source_id, path)              (since 1.2)
+Control1.Search(source_id, query, limit)      (since 1.2)
+Control1.ActivateSourceItem(source_id, item)  (since 1.2)
 ```
+
+> **Correction.** An earlier version of this document claimed catalogue needed
+> *no new protocol*. That was true of the plugin half only. `Source1.Browse`
+> existed, but nothing called it: the daemon had no `browse` on its plugin
+> link and `Control1` had no verb, so a plugin could describe a catalogue that
+> no control surface could ever see. The `Control1` verbs above, and
+> `container_path` below, close that; the reframing itself stands.
 
 A streaming plugin exposes its stations as a browsable tree — by genre, by
 country, whatever suits — and a control surface renders it with the same code
-it uses for a UPnP server or a file library. `Load` plays one.
+it uses for a UPnP server or a file library. `ActivateSourceItem` plays one,
+switching sources and loading in one call so the load cannot land on a source
+that does not yet hold the audio path.
+
+Two properties of the browse verbs are worth stating, because they are not
+obvious from the signatures:
+
+- **They name the source explicitly**, unlike every transport verb, which acts
+  on the active one. Choosing a station while Bluetooth still plays is the
+  normal case; a browser that could only see the active source would force the
+  user to interrupt playback in order to look at a list.
+- **Entries carry `batahola:containerPath`** when they can be descended into.
+  `Browse` takes a path, but nothing else in the MPRIS/xesam vocabulary says
+  which returned entries *have* one, so without it a tree is un-walkable. An
+  entry may carry both a container path and a track id — an album that is
+  browsable and playable whole.
 
 Where that list *comes from* is entirely the plugin's business: a TOML shipped
 in the image, a fetch from a station directory, a scrape, a hardcoded array.
@@ -156,11 +182,15 @@ Very little, deliberately:
 
 ## Suggested order
 
-1. **Nothing.** First check how much of the streaming plugin's requirement is
-   catalogue and can be served by `Browse` today.
+1. ~~**Nothing.**~~ **Done:** `Control1.Browse`/`Search` and `container_path`
+   landed, so a read-only catalogue is now servable end to end — plugin,
+   daemon, HTTP API, web UI. Check how much of the streaming plugin's
+   requirement this already covers before building anything below.
 2. **Config layering + `ReloadSettings`** — small, and needed by every plugin
    on a read-only-`/usr` device regardless of what else lands.
 3. **Systemd credentials for secrets** — packaging only, no protocol change.
 4. **Writable browse paths** — once there is a concrete second consumer
    (presets, favourites) rather than only the streaming plugin, so the shape is
-   validated against more than one case.
+   validated against more than one case. Now cheaper than when this was
+   written: the namespace, the item vocabulary and the proxying pattern all
+   exist, so this is four verbs on top rather than a new concept.

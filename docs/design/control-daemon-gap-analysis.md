@@ -11,8 +11,8 @@ plugin and forwards user intent to it.
 them (standby) was not merely a missing API — it conflicted with how the daemon
 holds the audio path.
 
-**Status:** G1, G4 and G5 are implemented. G2, G3 and G6 are specified below
-but not built.
+**Status:** G1, G4, G5 and G7 are implemented. G2, G3 and G6 are specified
+below but not built.
 
 ---
 
@@ -190,6 +190,37 @@ problem.
 document is expressible, and state plainly in the SDK docs that a control
 surface may equally be an unregistered `Control1` client. Registration buys
 diagnostics — the daemon can list what is attached — not capability.
+
+### G7 — A control surface could not see any catalogue *(implemented)*
+
+**Requirement:** not from libretouch-ctrl directly, but from the same question
+its presets raise — a preset names an item, and something has to let a user
+find that item in the first place.
+
+**Problem:** `Source1.Browse` and `Source1.Search` existed and the plugin SDK
+exposed both, but nothing called them. `PluginLink` had no `browse`, and
+`Control1` had no verb. A plugin could describe a full catalogue that no
+control surface could ever reach — the tree stopped at the daemon boundary.
+
+A second, quieter problem: `Browse` takes a path, but nothing in the returned
+`a{sv}` said which entries *had* one, so even with a verb the tree could not be
+walked past its root.
+
+**Implemented:**
+
+```
+Control1.Browse(source_id, path)          -> Vec<MetadataMap>
+Control1.Search(source_id, query, limit)  -> Vec<MetadataMap>
+batahola:containerPath                     (metadata key, on containers only)
+```
+
+Both name the source explicitly, unlike every other `Control1` verb, because
+browsing is how a source gets chosen — see the note in
+[`ARCHITECTURE.md`](../ARCHITECTURE.md). The daemon proxies and interprets
+nothing.
+
+This also makes presets usable end to end: browse to find an item, then
+`ActivateSourceItem` to play it, and store the same id as a preset.
 
 ### Minor
 

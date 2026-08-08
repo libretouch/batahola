@@ -160,8 +160,12 @@ acceptance checklist that closes them:
   every device-facing path is compiled and linted but unexercised. The
   PipeWire property key BlueZ uses (`api.bluez5.address`) is unconfirmed and
   configurable for that reason.
-- `Control1.Stop` forwards to the plugin but leaves the source selected; no
-  verb releases the audio path outright.
+- `Control1.Stop` forwards to the plugin but leaves the source selected and
+  its node linked. That is deliberate — `Control1.Suspend` is the verb that
+  releases the audio path so the sink can close for standby.
+- Browsing is proxied but nothing ships a catalogue yet: no source in the tree
+  declares `BROWSE`, so `Control1.Browse` and the web UI's browse affordance
+  are exercised only by tests.
 - The Bluetooth plugin predates `SourceHandler::started` and still uses a
   second bus connection for outbound calls. It works; collapsing it onto the
   hook is worthwhile cleanup.

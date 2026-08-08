@@ -39,6 +39,19 @@ JSON throughout. `axum` 0.8 is already a dependency.
 | `PUT` | `/api/muted` | body `{"muted": true}` |
 | `GET` | `/` | the web UI |
 
+Added after this plan was executed, when `Control1` gained catalogue verbs —
+`/api/sources` entries also carry `browsable` and `searchable`:
+
+| Method | Path | Behaviour |
+|---|---|---|
+| `GET` | `/api/sources/{id}/browse?path=` | `ControlProxy::browse`; empty path is the root |
+| `GET` | `/api/sources/{id}/search?q=&limit=` | `ControlProxy::search`; `limit` defaults to 50, capped at 500 |
+| `POST` | `/api/sources/{id}/play` | body `{"item": "…"}` → `activate_source_item` |
+
+Browse and search name the source in the path rather than acting on the active
+one, and never activate it: choosing a station while something else plays is
+the normal case. Only `/play` switches sources.
+
 `/api/status` shape — decode metadata with `batahola_ipc::metadata::decode`:
 
 ```json

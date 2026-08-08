@@ -152,11 +152,32 @@ example drop-ins — are in [`packaging/`](../packaging).
   plugin  --Register/AnnounceNode/ReportMetadata-->  daemon   (org.batahola.Daemon1)
   daemon  --Activate(cause)/Play/Seek/Browse---->    plugin   (org.batahola.Source1)
   control --Play/ActivateSource/SetVolume------->    daemon   (org.batahola.Control1)
+  control --Browse/Search/ActivateSourceItem---->    daemon   (proxied to Source1)
   daemon  --PropertiesChanged / signals-------->     control  (broadcast)
 ```
 
 `AnnounceNode` is the audio handshake: the plugin creates its own PipeWire node
 and reports the id, and the daemon links it in. No PCM crosses D-Bus.
+
+### Catalogue versus source list
+
+A source is a thing arbitration switches between; a catalogue is what one
+source contains. Internet radio is one source with a thousand stations, not a
+thousand sources — the source list is what a hardware "next input" button
+cycles and what routing policy is configured per entry, and neither survives
+being filled with content.
+
+So `Control1.Browse`/`Search` name their source explicitly rather than acting
+on the active one, because browsing is *how* a source gets chosen: requiring
+activation first would mean interrupting playback to look at a list. They take
+no audio path, hold no locks across the outbound call, and the daemon neither
+caches nor interprets the result — it decodes the `a{sv}` and passes it on, so
+a third-party source needs no daemon change.
+
+Descent is carried by `batahola:containerPath` on an entry. `Browse` takes a
+path, but nothing else in the MPRIS/xesam vocabulary says which returned
+entries *have* one; without it a tree cannot be walked. An entry may carry both
+a container path and a track id.
 
 Plugins send `PROTOCOL_VERSION` at registration. A major mismatch is refused
 outright rather than guessed at, because a plugin that misunderstands the node
@@ -164,9 +185,9 @@ handshake produces silence — much harder to diagnose than a refusal to start.
 
 ## Status
 
-241 tests, clippy clean at pedantic level.
+312 tests, clippy clean at pedantic level.
 
-Complete and tested: the domain model, wire protocol (1.1), resampling policy,
+Complete and tested: the domain model, wire protocol (1.2), resampling policy,
 routing policy, crossfades, configuration with third-party drop-in merging, the
 null backend, the daemon's `Daemon1`/`Control1` service with grant execution
 and fade driving, the PipeWire backend (registry, per-channel linking, gain
