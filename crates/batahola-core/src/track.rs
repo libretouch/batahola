@@ -29,9 +29,32 @@ pub struct TrackMetadata {
     /// this over the daemon's HTTP surface rather than inlining image bytes
     /// across D-Bus.
     pub artwork_uri: Option<String>,
+    /// For a browse result: the path to pass back to `Browse` to descend into
+    /// this entry, if it is a container rather than something playable.
+    ///
+    /// Without this a browse tree cannot be walked — `Browse` accepts a path,
+    /// but nothing in a returned item would say which entries *have* one. A
+    /// genre, a UPnP container and a playlist are all containers; a station
+    /// and a track are not.
+    ///
+    /// Only meaningful in browse and search results. It is always `None` on
+    /// the metadata of a playing item, which is why it does not appear in
+    /// [`Self::display_label`]'s fallbacks.
+    pub container_path: Option<String>,
 }
 
 impl TrackMetadata {
+    /// Whether this browse entry is a container to descend into rather than
+    /// something that can be played.
+    ///
+    /// The two are not exclusive in principle — a plugin may offer an album
+    /// that is both browsable and playable whole — so a control surface should
+    /// treat this as "offers descent", not as "is not playable".
+    #[must_use]
+    pub const fn is_container(&self) -> bool {
+        self.container_path.is_some()
+    }
+
     /// Whether this is an unbounded stream rather than a finite track.
     ///
     /// Control surfaces use this to hide the seek bar and the remaining-time
@@ -101,6 +124,26 @@ mod tests {
 
         meta.title = None;
         assert_eq!(meta.display_label(), "Unknown");
+    }
+
+    #[test]
+    fn a_container_is_distinguishable_from_a_playable_entry() {
+        // What makes a browse tree walkable: the path to descend to lives on
+        // the entry, so a control surface never has to guess or build paths.
+        let genre = TrackMetadata {
+            title: Some("Rock".into()),
+            container_path: Some("/genres/rock".into()),
+            ..TrackMetadata::default()
+        };
+        assert!(genre.is_container());
+        assert_eq!(genre.container_path.as_deref(), Some("/genres/rock"));
+
+        let station = TrackMetadata {
+            title: Some("Example Radio Six".into()),
+            id: Some(TrackId::new("http://stream.example/6")),
+            ..TrackMetadata::default()
+        };
+        assert!(!station.is_container());
     }
 
     #[test]

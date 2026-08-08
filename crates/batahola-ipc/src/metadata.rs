@@ -27,6 +27,9 @@ pub const KEY_GENRE: &str = "xesam:genre";
 pub const KEY_YEAR: &str = "xesam:contentCreated";
 /// Batahola extension: which source produced this item.
 pub const KEY_SOURCE_ID: &str = "batahola:sourceId";
+/// Batahola extension: the path to pass back to `Browse` to descend into this
+/// entry. Present only on containers, and only in browse or search results.
+pub const KEY_CONTAINER_PATH: &str = "batahola:containerPath";
 
 /// A decoded metadata map.
 pub type MetadataMap = HashMap<String, OwnedValue>;
@@ -60,6 +63,7 @@ pub fn encode(meta: &TrackMetadata) -> MetadataMap {
     put_str(&mut map, KEY_ALBUM_ARTIST, meta.album_artist.as_ref());
     put_str(&mut map, KEY_GENRE, meta.genre.as_ref());
     put_str(&mut map, KEY_ART_URL, meta.artwork_uri.as_ref());
+    put_str(&mut map, KEY_CONTAINER_PATH, meta.container_path.as_ref());
     put_u32(&mut map, KEY_TRACK_NUMBER, meta.track_number);
     put_u32(&mut map, KEY_DISC_NUMBER, meta.disc_number);
     put_u32(&mut map, KEY_YEAR, meta.year);
@@ -116,6 +120,7 @@ pub fn decode(map: &MetadataMap) -> TrackMetadata {
         genre: get_string(map, KEY_GENRE),
         duration,
         artwork_uri: get_string(map, KEY_ART_URL),
+        container_path: get_string(map, KEY_CONTAINER_PATH),
     }
 }
 
@@ -140,9 +145,32 @@ mod tests {
             genre: Some("Folk".into()),
             duration: Some(Duration::from_millis(218_500)),
             artwork_uri: Some("http://localhost:8080/art/1".into()),
+            container_path: None,
         };
 
         assert_eq!(decode(&encode(&original)), original);
+    }
+
+    #[test]
+    fn a_container_survives_a_round_trip_and_a_plain_item_carries_no_path() {
+        let container = TrackMetadata {
+            title: Some("Rock".into()),
+            container_path: Some("/genres/rock".into()),
+            ..TrackMetadata::default()
+        };
+        let map = encode(&container);
+        assert!(map.contains_key(KEY_CONTAINER_PATH));
+        assert_eq!(decode(&map), container);
+        assert!(decode(&map).is_container());
+
+        let station = TrackMetadata {
+            title: Some("Example Radio Six".into()),
+            id: Some(TrackId::new("http://stream.example/6")),
+            ..TrackMetadata::default()
+        };
+        let map = encode(&station);
+        assert!(!map.contains_key(KEY_CONTAINER_PATH));
+        assert!(!decode(&map).is_container());
     }
 
     #[test]
