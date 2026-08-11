@@ -49,6 +49,7 @@
 
 mod gain;
 mod ports;
+mod route;
 mod registry;
 mod sink;
 
@@ -64,6 +65,7 @@ use std::{
 use pipewire::{
     context::ContextRc,
     core::{CoreRc, PW_ID_CORE},
+    device::{Device, DeviceListener},
     link::Link,
     main_loop::MainLoopRc,
     node::Node,
@@ -81,6 +83,7 @@ use crate::{
 };
 use ports::{PairingStrategy, PortInfo, pair_ports};
 use registry::{NodeRegistry, PropertyMap};
+use route::RouteTarget;
 use sink::is_target_sink;
 
 /// How long a trait method waits for the audio thread to reply before giving
@@ -323,6 +326,18 @@ struct PortRecord {
 #[derive(Default)]
 struct ThreadLocalState {
     sink_node_id: Option<u32>,
+    /// The card behind the sink, taken from the sink node's `device.id`.
+    /// Master volume is a property of the card's route, not of the node --
+    /// see route.rs.
+    sink_device_id: Option<u32>,
+    /// The output route to write volume to, learned from the device's own
+    /// `enum_params(Route)`. `None` until that reply arrives, which is why
+    /// the node-Props path stays as a fallback.
+    output_route: Option<RouteTarget>,
+    device_proxies: BTreeMap<u32, Device>,
+    /// Held only to keep the param callbacks alive; dropping a listener
+    /// unsubscribes it.
+    device_listeners: Vec<DeviceListener>,
     link_factory: Option<String>,
     node_proxies: BTreeMap<u32, Node>,
     ports: BTreeMap<u32, PortRecord>,
@@ -359,10 +374,58 @@ fn on_global(
             if state.sink_node_id.is_none() && is_target_sink(&props, device) {
                 tracing::info!(node = global.id, ?props, "resolved sink node");
                 state.sink_node_id = Some(global.id);
+                // The card this sink belongs to. Master volume is set on its
+                // route, so without this there is nothing to write to.
+                state.sink_device_id = props.get("device.id").and_then(|v| v.parse().ok());
+                if state.sink_device_id.is_none() {
+                    tracing::warn!(
+                        node = global.id,
+                        "sink node has no device.id; master volume will fall back to \
+                         software gain on the node, which a session manager may overwrite"
+                    );
+                }
             }
             if let Some(node_proxy) = node_proxy {
                 state.node_proxies.insert(global.id, node_proxy);
             }
+        }
+        ObjectType::Device => {
+            let props = dict_to_map(global.props);
+            tracing::debug!(device = global.id, ?props, "pipewire device discovered");
+            let Ok(proxy) = registry_rc.bind::<Device, _>(global) else {
+                return;
+            };
+            // Routes are not in the global's properties; they have to be
+            // asked for, and the answer arrives on this callback.
+            let route_state = Rc::clone(state);
+            let device_id = global.id;
+            let listener = proxy
+                .add_listener_local()
+                .param(move |_seq, param_type, _index, _next, pod| {
+                    if param_type != ParamType::Route {
+                        return;
+                    }
+                    let Some(pod) = pod else { return };
+                    let Some(target) = route::parse_output_route(pod.as_bytes()) else {
+                        return;
+                    };
+                    let mut state = route_state.borrow_mut();
+                    if state.sink_device_id == Some(device_id) && state.output_route != Some(target)
+                    {
+                        tracing::info!(
+                            device = device_id,
+                            route.index = target.index,
+                            route.device = target.device,
+                            "resolved the output route for master volume"
+                        );
+                        state.output_route = Some(target);
+                    }
+                })
+                .register();
+            proxy.enum_params(0, Some(ParamType::Route), 0, u32::MAX);
+            let mut state = state.borrow_mut();
+            state.device_proxies.insert(global.id, proxy);
+            state.device_listeners.push(listener);
         }
         ObjectType::Port => {
             let props = dict_to_map(global.props);
@@ -584,6 +647,48 @@ fn set_gain_on(
     Ok(())
 }
 
+/// Set the speaker's volume, preferring the card's hardware route.
+///
+/// The route is the real control: it lands in the codec's mixer, so nothing
+/// else in the graph can overwrite it and the attenuation costs no bits. The
+/// node-Props fallback exists only for the window before the device has
+/// answered `enum_params(Route)`, and for a hypothetical sink with no card
+/// behind it at all -- it is software gain, and a session manager that
+/// manages that node may undo it.
+fn set_master_volume_on(state: &Rc<RefCell<ThreadLocalState>>, gain: f32) -> Result<()> {
+    let (device_id, route, sink_id) = {
+        let state = state.borrow();
+        (state.sink_device_id, state.output_route, state.sink_node_id)
+    };
+
+    if let (Some(device_id), Some(route)) = (device_id, route) {
+        let state_ref = state.borrow();
+        let proxy = state_ref
+            .device_proxies
+            .get(&device_id)
+            .ok_or_else(|| Error::Audio(format!("device {device_id} is not known to the backend")))?;
+        let bytes = route::route_volume_pod(route, gain, 2);
+        let pod = Pod::from_bytes(&bytes)
+            .ok_or_else(|| Error::Audio("failed to build the route volume pod".into()))?;
+        proxy.set_param(ParamType::Route, 0, pod);
+        tracing::debug!(
+            device = device_id,
+            route.index = route.index,
+            gain,
+            "master volume set on the hardware route"
+        );
+        return Ok(());
+    }
+
+    let sink_id = sink_id.ok_or_else(|| Error::Audio("no sink resolved yet".into()))?;
+    tracing::debug!(
+        node = sink_id,
+        gain,
+        "no output route yet; falling back to software gain on the sink node"
+    );
+    set_gain_on(state, sink_id, gain, 2)
+}
+
 fn handle_command(
     cmd: Command,
     main_loop: &MainLoopRc,
@@ -604,12 +709,7 @@ fn handle_command(
             let _ = reply.send(Ok(()));
         }
         Command::SetMasterVolume { volume, reply } => {
-            let sink_id = state.borrow().sink_node_id;
-            let result = sink_id.map_or_else(
-                || Err(Error::Audio("no sink resolved yet".into())),
-                |id| set_gain_on(state, id, volume.get(), 2),
-            );
-            let _ = reply.send(result);
+            let _ = reply.send(set_master_volume_on(state, volume.get()));
         }
         Command::SetNodeGain { node, gain, reply } => {
             let channels = state
