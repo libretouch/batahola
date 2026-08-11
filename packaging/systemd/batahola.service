@@ -27,7 +27,18 @@ RestartSec=2s
 
 User=batahola
 Group=batahola
-SupplementaryGroups=audio
+# `pipewire` is needed to reach the socket, not to produce audio: the system
+# pipewire.socket is SocketUser=pipewire, SocketGroup=pipewire, SocketMode=0660,
+# so a client outside that group gets EACCES on connect.
+SupplementaryGroups=audio pipewire
+
+# Where to find that socket. A *user* PipeWire is located through
+# XDG_RUNTIME_DIR, which a system service does not have, so without this
+# libpipewire has nowhere to look and pw_context_connect fails with a bare
+# "Creation failed". The system pipewire.service and wireplumber.service set
+# the same variable (as %t/pipewire, which is /run/pipewire for a system
+# unit); this is the client side of that agreement.
+Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
 
 # The daemon reads configuration and talks to PipeWire. It needs nothing else.
 NoNewPrivileges=true

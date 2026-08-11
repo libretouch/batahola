@@ -49,7 +49,15 @@ RestartSec=2s
 
 User=batahola
 Group=batahola
-SupplementaryGroups=audio
+# Same as the daemon: group `pipewire` to be allowed onto the 0660 socket.
+# Plugins that own a graph node -- http_stream decodes into one, and aux needs
+# one for metering under the signal-gate feature -- are PipeWire clients in
+# their own right, not just D-Bus peers of the daemon.
+SupplementaryGroups=audio pipewire
+
+# See batahola.service: a system service has no XDG_RUNTIME_DIR, so the
+# PipeWire socket has to be pointed at explicitly.
+Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
 
 NoNewPrivileges=true
 PrivateTmp=true
