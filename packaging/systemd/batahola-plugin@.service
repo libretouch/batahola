@@ -59,6 +59,10 @@ SupplementaryGroups=audio pipewire
 # PipeWire socket has to be pointed at explicitly.
 Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
 
+# Plugins must land on the same bus as the daemon, for the same reason: the
+# SDK's default is the session bus. See batahola.service.
+Environment=BATAHOLA_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

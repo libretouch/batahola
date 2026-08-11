@@ -40,6 +40,14 @@ SupplementaryGroups=audio pipewire
 # unit); this is the client side of that agreement.
 Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
 
+# Without this the daemon connects to the *session* bus, which is the right
+# default for a workstation and wrong for an appliance: there is no session
+# here, so the connect fails with a bare EACCES long before the bus policy
+# below ever applies. Everything else already assumes the system bus -- this
+# unit is Type=dbus on it, org.batahola.Daemon.conf is a system bus policy,
+# and libretouch-ctrl's config asks for bus = "system".
+Environment=BATAHOLA_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+
 # The daemon reads configuration and talks to PipeWire. It needs nothing else.
 NoNewPrivileges=true
 PrivateTmp=true
