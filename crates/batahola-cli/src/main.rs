@@ -6,12 +6,12 @@
 
 use batahola_ipc::{DEFAULT_BUS_ADDRESS_ENV, metadata, proxy::ControlProxy};
 use clap::{Parser, Subcommand};
-use zbus::Connection;
 
 #[derive(Debug, Parser)]
 #[command(name = "batahola", version, about)]
 struct Args {
-    /// Bus address; defaults to $BATAHOLA_BUS_ADDRESS, then the session bus.
+    /// Bus address; defaults to $BATAHOLA_BUS_ADDRESS, then the session bus,
+    /// then the system bus.
     #[arg(long, env = DEFAULT_BUS_ADDRESS_ENV)]
     bus: Option<String>,
 
@@ -53,14 +53,7 @@ enum Command {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    let connection = match &args.bus {
-        Some(address) => {
-            zbus::connection::Builder::address(address.as_str())?
-                .build()
-                .await?
-        }
-        None => Connection::session().await?,
-    };
+    let connection = batahola_ipc::connect(args.bus.as_deref()).await?;
     let control = ControlProxy::new(&connection).await?;
 
     match args.command {

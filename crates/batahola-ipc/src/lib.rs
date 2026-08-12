@@ -1,7 +1,9 @@
 //! The Batahola plugin protocol.
 //!
-//! Plugins are separate processes. They talk to the daemon over D-Bus on the
-//! session bus (or a private bus, see [`DEFAULT_BUS_ADDRESS_ENV`]), and they
+//! Plugins are separate processes. They talk to the daemon over D-Bus on
+//! whichever bus [`bus::connect`] settles on — a private one named by
+//! [`DEFAULT_BUS_ADDRESS_ENV`] on an appliance, the session bus on a
+//! developer's machine — and they
 //! carry **no PCM** — audio moves through the PipeWire graph, and this
 //! protocol only names the graph nodes so the daemon can wire them up.
 //!
@@ -21,11 +23,13 @@
 //! that misunderstands the audio-node handshake produces silence, which is
 //! much harder to diagnose than a refusal at startup.
 
+pub mod bus;
 pub mod metadata;
 pub mod names;
 pub mod proxy;
 pub mod wire;
 
+pub use bus::connect;
 pub use names::{
     CONTROL_INTERFACE, DAEMON_BUS_NAME, DAEMON_INTERFACE, DAEMON_OBJECT_PATH,
     DEFAULT_BUS_ADDRESS_ENV, PLUGIN_OBJECT_PATH, SOURCE_INTERFACE,
