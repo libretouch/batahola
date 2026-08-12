@@ -30,10 +30,16 @@ pub enum RepeatMode {
     Queue,
 }
 
-/// Playback volume as a linear scalar in `0.0..=1.0`.
+/// Playback volume on the perceptual scale, `0.0..=1.0`.
 ///
-/// Stored linear and converted to dB at the graph edge; control surfaces that
-/// want a perceptual curve apply it themselves.
+/// This is the number a person sets and reads: the same scale `alsamixer`,
+/// `wpctl` and `pactl` show, so 0.5 here is 50% in all of them. It is *not*
+/// an amplitude — [`Volume::amplitude`] is the one place the two scales meet.
+///
+/// This type used to hold amplitude and leave the curve to "control surfaces
+/// that want a perceptual one". None of them ever applied it, so the entire
+/// range lived in the top 26 dB of the codec's 87 dB and the quietest setting
+/// short of mute was still loud.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Volume(f32);
@@ -64,6 +70,22 @@ impl Volume {
     #[must_use]
     pub const fn get(self) -> f32 {
         self.0
+    }
+
+    /// The linear amplitude this volume means, for the edge of the graph.
+    ///
+    /// `amplitude = volume³`. That exponent is not a taste: PipeWire's
+    /// `channelVolumes` is amplitude, and alsa-utils' `volume_mapping.c`
+    /// displays `10^(dB/60)`, which is the cube root of amplitude. Cubing
+    /// here is exactly what makes batahola's number and the alsamixer bar
+    /// the same number.
+    ///
+    /// Deliberately not a `From<Volume> for f32` impl: the conversion is
+    /// lossy in *meaning*, not just in value, so every call site should have
+    /// to name which of the two scales it wants.
+    #[must_use]
+    pub fn amplitude(self) -> f32 {
+        self.0.powi(3)
     }
 
     #[must_use]
@@ -122,6 +144,44 @@ mod tests {
         assert!(Volume::new(1.1).is_err());
         assert!(Volume::new(f32::NAN).is_err());
         assert!(Volume::new(0.5).is_ok());
+    }
+
+    // Exactness is the assertion: silence must be silence and unity must be
+    // unity, or the curve introduces attenuation at full scale.
+    #[allow(clippy::float_cmp)]
+    #[test]
+    fn mute_and_full_are_fixed_points_of_the_curve() {
+        assert_eq!(Volume::MUTED.amplitude(), 0.0);
+        assert_eq!(Volume::FULL.amplitude(), 1.0);
+    }
+
+    #[test]
+    fn amplitude_round_trips_through_the_alsamixer_mapping() {
+        // alsa-utils volume_mapping.c displays 10^(dB/60) for any control
+        // whose dB range exceeds 24 dB, which this speaker's does by a wide
+        // margin. Running a volume out to amplitude, into dB, and back
+        // through that formula has to return the volume we started with --
+        // otherwise batahola's number and the alsamixer bar disagree, which
+        // is the whole defect this curve exists to fix.
+        for level in [0.05f32, 0.10, 0.25, 0.50, 0.75, 1.00] {
+            let volume = Volume::new(level).expect("in range");
+            let db = 20.0 * volume.amplitude().log10();
+            let displayed = 10f32.powf(db / 60.0);
+            assert!(
+                (displayed - level).abs() < 1e-5,
+                "{level}: alsamixer would show {displayed}"
+            );
+        }
+    }
+
+    #[test]
+    fn half_volume_lands_where_the_hardware_can_be_quiet() {
+        // The regression this guards: linear amplitude put 0.5 at -6 dB and
+        // the lowest non-mute step at -26 dB, so the bottom half of the
+        // codec's 87 dB was unreachable and nothing could be set quiet.
+        let db = |v: f32| 20.0 * Volume::new(v).expect("in range").amplitude().log10();
+        assert!((db(0.5) - -18.06).abs() < 0.01, "{}", db(0.5));
+        assert!(db(0.05) < -70.0, "{}", db(0.05));
     }
 
     #[test]

@@ -44,6 +44,11 @@ pub trait AudioBackend: Debug + Send {
 
     /// Set the master volume applied in the sink chain.
     ///
+    /// Takes a [`Volume`], which is perceptual; the backend converts to
+    /// amplitude at the point it talks to the graph. Contrast `set_node_gain`
+    /// below, which takes a raw amplitude — the two are different scales and
+    /// the type is what keeps them apart.
+    ///
     /// Not called for sources that advertised `OWN_VOLUME`; those are sent
     /// their level directly so the signal is not attenuated twice.
     fn set_master_volume(&mut self, volume: Volume) -> Result<()>;

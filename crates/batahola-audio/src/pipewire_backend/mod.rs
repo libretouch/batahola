@@ -709,7 +709,10 @@ fn handle_command(
             let _ = reply.send(Ok(()));
         }
         Command::SetMasterVolume { volume, reply } => {
-            let _ = reply.send(set_master_volume_on(state, volume.get()));
+            // Perceptual -> amplitude, here and nowhere else. Everything past
+            // this line is linear, which is what channelVolumes means, and
+            // everything before it is the scale the user sees.
+            let _ = reply.send(set_master_volume_on(state, volume.amplitude()));
         }
         Command::SetNodeGain { node, gain, reply } => {
             let channels = state
