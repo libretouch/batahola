@@ -52,8 +52,8 @@ add a dependency on a BlueZ crate.
 
 ## Mapping to Batahola
 
-**Source id:** `bt_` + address with `:` → `_`, e.g. `bt_AA_BB_CC_DD_EE_FF`.
-Must be a valid D-Bus name element (alphanumerics and underscore).
+**Source id:** BlueZ's `Device1.Name`, with the Bluetooth address as a fallback
+when a device does not publish a name.
 
 **Descriptor:**
 - `display_name`: the device `Alias`, else `Name`, else the address.

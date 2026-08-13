@@ -47,20 +47,14 @@ fn get_string_vec(map: &PropMap, key: &str) -> Option<Vec<String>> {
     Vec::<String>::try_from(value).ok()
 }
 
-/// Turn a device address into a valid, stable Batahola source id.
+/// Use BlueZ's device name as the Batahola source id.
 ///
-/// `AA:BB:CC:DD:EE:FF` becomes `bt_AA_BB_CC_DD_EE_FF`. Anything that is not
-/// ASCII-alphanumeric or an underscore is dropped rather than kept, so even a
-/// malformed address (extra separators, stray characters) still yields a
-/// legal D-Bus name element instead of a source that fails to register.
+/// The address is a stable fallback for devices that do not publish a name.
+/// Source ids are opaque strings on the Batahola D-Bus API, so the advertised
+/// name does not need to be rewritten into a D-Bus name element.
 #[must_use]
-pub fn source_id_for_address(address: &str) -> SourceId {
-    let sanitized: String = address
-        .chars()
-        .map(|c| if c == ':' { '_' } else { c })
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    SourceId::new(format!("bt_{sanitized}"))
+pub fn source_id_for_device(name: Option<&str>, address: &str) -> SourceId {
+    SourceId::new(name.filter(|name| !name.is_empty()).unwrap_or(address))
 }
 
 /// AVRCP `Status` string to [`PlaybackStatus`].
@@ -146,7 +140,7 @@ impl DeviceState {
 
     #[must_use]
     pub fn source_id(&self) -> SourceId {
-        source_id_for_address(&self.address)
+        source_id_for_device(self.name.as_deref(), &self.address)
     }
 
     /// Whether the device offers the A2DP Source role — i.e. it is a phone
@@ -358,35 +352,21 @@ mod tests {
         map
     }
 
-    // --- address -> source id ---
+    // --- BlueZ name -> source id ---
 
     #[test]
-    fn address_becomes_a_dbus_safe_source_id() {
+    fn device_name_becomes_source_id() {
         assert_eq!(
-            source_id_for_address("AA:BB:CC:DD:EE:FF").as_str(),
-            "bt_AA_BB_CC_DD_EE_FF"
+            source_id_for_device(Some("bs24"), "AA:BB:CC:DD:EE:FF").as_str(),
+            "bs24"
         );
     }
 
     #[test]
-    fn lowercase_address_round_trips_case_as_is() {
-        let id = source_id_for_address("aa:bb:cc:dd:ee:ff");
-        assert_eq!(id.as_str(), "bt_aa_bb_cc_dd_ee_ff");
-    }
-
-    #[test]
-    fn malformed_address_still_yields_a_valid_dbus_name_element() {
-        // Nothing guarantees BlueZ hands back a clean colon-separated
-        // address; a source id that fails `PluginId`-style validation would
-        // never register. Every character outside ASCII alphanumerics and
-        // underscore is dropped rather than trusted through.
-        let id = source_id_for_address("AA:BB:ZZ garbage!!");
-        assert!(
-            id.as_str()
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        );
-        assert!(id.as_str().starts_with("bt_"));
+    fn missing_or_empty_name_falls_back_to_address() {
+        let address = "AA:BB:CC:DD:EE:FF";
+        assert_eq!(source_id_for_device(None, address).as_str(), address);
+        assert_eq!(source_id_for_device(Some(""), address).as_str(), address);
     }
 
     // --- BlueZ Track a{sv} -> TrackMetadata ---
