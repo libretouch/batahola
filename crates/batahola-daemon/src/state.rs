@@ -414,10 +414,6 @@ impl<L: PluginLink> DaemonState<L> {
     /// finding nothing is not a failure.
     pub async fn poll_node_matches(&self) {
         let newly = { self.backend.lock().await.take_newly_matched() };
-        if newly.is_empty() {
-            return;
-        }
-
         for (query, node) in newly {
             // Map the query back to whichever source registered it.
             let source = {
@@ -446,6 +442,30 @@ impl<L: PluginLink> DaemonState<L> {
             };
             let plugin = plugin.unwrap_or_default();
             self.announce_node(&plugin, source.as_str(), node.0).await;
+        }
+
+        // A node's registry properties can arrive before its ports.  In that
+        // ordering announce_node records the id, but attach cannot create any
+        // links yet.  Port arrivals do not produce another node match, so
+        // retry every audible node that is still missing its stream.  Once
+        // attach succeeds the streams entry makes subsequent polls no-ops.
+        let attached: Vec<SourceId> = self.streams.lock().await.keys().cloned().collect();
+        let retry = {
+            let registry = self.registry.lock().await;
+            registry
+                .audible()
+                .into_iter()
+                .filter(|source| !attached.contains(source))
+                .filter_map(|source| {
+                    registry
+                        .source(&source)
+                        .and_then(|entry| entry.node_id)
+                        .map(|node| (source, NodeId(node)))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (source, node) in retry {
+            self.attach_and_fade_in(&source, node).await;
         }
     }
 
@@ -995,7 +1015,7 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
 
     use batahola_audio::{NullBackend, ResamplerMode, SinkConfig};
-    use batahola_core::SourceCapabilities;
+    use batahola_core::{Error, SourceCapabilities};
     use batahola_ipc::wire::{ClockWire, StreamFormatWire};
 
     use super::*;
@@ -1165,6 +1185,9 @@ mod tests {
         graph: FakeGraph,
         /// Queries that found nothing, awaiting a node appearing later.
         pending: Arc<StdMutex<Vec<BTreeMap<String, String>>>>,
+        /// Number of upcoming attach calls that should fail, modelling a
+        /// PipeWire node whose ports have not reached the registry yet.
+        attach_failures: Arc<StdMutex<usize>>,
     }
 
     impl AudioBackend for SpyBackend {
@@ -1213,6 +1236,12 @@ mod tests {
             node: NodeId,
             format: StreamFormat,
         ) -> batahola_core::Result<StreamHandle> {
+            let mut failures = self.attach_failures.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(Error::Audio("node ports are not ready".to_owned()));
+            }
+            drop(failures);
             self.inner.attach(node, format)
         }
 
@@ -1266,6 +1295,7 @@ mod tests {
         master_volume: Arc<StdMutex<Volume>>,
         /// The fake PipeWire graph, so a test can make a node appear.
         graph: FakeGraph,
+        attach_failures: Arc<StdMutex<usize>>,
     }
 
     impl Harness {
@@ -1321,11 +1351,13 @@ mod tests {
 
             let master_volume = Arc::new(StdMutex::new(Volume::default()));
             let graph = Arc::new(StdMutex::new(Vec::new()));
+            let attach_failures = Arc::new(StdMutex::new(0));
             let backend: Box<dyn AudioBackend> = Box::new(SpyBackend {
                 inner: NullBackend::new(&SinkConfig::default()).unwrap(),
                 master_volume: master_volume.clone(),
                 graph: graph.clone(),
                 pending: Arc::new(StdMutex::new(Vec::new())),
+                attach_failures: attach_failures.clone(),
             });
             let link = Arc::new(FakeLink {
                 catalogue,
@@ -1337,6 +1369,7 @@ mod tests {
                 link,
                 master_volume,
                 graph,
+                attach_failures,
             }
         }
 
@@ -1357,6 +1390,18 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
             self.graph.lock().unwrap().push((props, node_id));
+        }
+
+        fn fail_next_attach(&self) {
+            *self.attach_failures.lock().unwrap() = 1;
+        }
+
+        async fn is_attached(&self, source: &str) -> bool {
+            self.state
+                .streams
+                .lock()
+                .await
+                .contains_key(&SourceId::new(source))
         }
 
         /// Attach a node for `source`, as if its plugin had just announced it.
@@ -1601,6 +1646,34 @@ mod tests {
         harness.state.poll_node_matches().await;
 
         assert_eq!(harness.node_of("bt0").await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn polling_retries_a_matched_node_until_its_ports_are_ready() {
+        let harness = Harness::new();
+        harness.add_node(&[("api.bluez5.address", "AA:BB:CC:DD:EE:FF")], 7);
+        harness.fail_next_attach();
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .announce_node_match(
+                "bluetooth",
+                "bt0",
+                [(
+                    "api.bluez5.address".to_owned(),
+                    "AA:BB:CC:DD:EE:FF".to_owned(),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .await;
+
+        assert_eq!(harness.node_of("bt0").await, Some(7));
+        assert!(!harness.is_attached("bt0").await);
+
+        harness.state.poll_node_matches().await;
+
+        assert!(harness.is_attached("bt0").await);
     }
 
     #[tokio::test]
