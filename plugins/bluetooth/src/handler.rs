@@ -26,7 +26,8 @@ use zbus::Connection;
 use crate::{
     bluez::{MediaPlayer1Proxy, MediaTransport1Proxy},
     model::{
-        DeviceRegistry, DeviceState, PropMap, diff_playable, status_from_avrcp, track_from_bluez,
+        DeviceRegistry, DeviceState, PropMap, TransportState, diff_playable, status_from_avrcp,
+        track_from_bluez,
     },
     push::DaemonPush,
     settings::Settings,
@@ -107,6 +108,16 @@ impl BluetoothHandler {
             .await
     }
 
+    /// Ask the daemon to give this source the audio path. The daemon owns the
+    /// arbitration policy, so a refusal is normal and not an error.
+    async fn claim_path(&self, source_id: &SourceId) {
+        match self.push.request_activation(source_id).await {
+            Ok(true) => tracing::info!(%source_id, "activation granted"),
+            Ok(false) => tracing::debug!(%source_id, "activation refused"),
+            Err(err) => tracing::warn!(%err, %source_id, "request_activation failed"),
+        }
+    }
+
     /// Push the current source list, and announce/request-activate anything
     /// newly playable since `previously_playable`.
     async fn reconcile(&self, previously_playable: &mut HashSet<String>) {
@@ -142,11 +153,7 @@ impl BluetoothHandler {
             }
 
             if self.settings.auto_activate {
-                match self.push.request_activation(&source_id).await {
-                    Ok(true) => tracing::info!(%source_id, "activation granted"),
-                    Ok(false) => tracing::debug!(%source_id, "activation refused"),
-                    Err(err) => tracing::warn!(%err, %source_id, "request_activation failed"),
-                }
+                self.claim_path(&source_id).await;
             }
         }
 
@@ -212,13 +219,6 @@ impl BluetoothHandler {
     }
 
     async fn handle_transport_change(&self, transport_path: &str, changed: &PropMap) {
-        let Some(volume) = changed
-            .get("Volume")
-            .and_then(|value| value.try_clone().ok())
-            .and_then(|value| u16::try_from(value).ok())
-        else {
-            return;
-        };
         let source = {
             self.registry
                 .lock()
@@ -227,9 +227,56 @@ impl BluetoothHandler {
                 .map(|(_, device)| device.source_id())
         };
         let Some(source) = source else { return };
-        let volume = f64::from(volume.min(ABSOLUTE_VOLUME_MAX)) / f64::from(ABSOLUTE_VOLUME_MAX);
-        if let Err(err) = self.push.report_volume(&source, volume).await {
-            tracing::warn!(%err, %source, "report_volume failed");
+
+        self.handle_transport_state(transport_path, &source, changed)
+            .await;
+
+        if let Some(volume) = changed
+            .get("Volume")
+            .and_then(|value| value.try_clone().ok())
+            .and_then(|value| u16::try_from(value).ok())
+        {
+            let volume =
+                f64::from(volume.min(ABSOLUTE_VOLUME_MAX)) / f64::from(ABSOLUTE_VOLUME_MAX);
+            if let Err(err) = self.push.report_volume(&source, volume).await {
+                tracing::warn!(%err, %source, "report_volume failed");
+            }
+        }
+    }
+
+    /// Track `MediaTransport1.State` and claim the audio path on the edge
+    /// where the phone starts streaming.
+    ///
+    /// A phone that stays connected while the speaker is in standby produces
+    /// no device or transport arrival for [`Self::reconcile`] to notice, so
+    /// this is the only signal that someone pressed play over there. AVRCP
+    /// `Status` cannot stand in for it: the daemon ignores status reports
+    /// from a source that is not currently active, which in standby is all
+    /// of them.
+    async fn handle_transport_state(
+        &self,
+        transport_path: &str,
+        source: &SourceId,
+        changed: &PropMap,
+    ) {
+        let Some(state) = changed
+            .get("State")
+            .and_then(|value| value.try_clone().ok())
+            .and_then(|value| String::try_from(value).ok())
+            .map(|state| TransportState::from_bluez(&state))
+        else {
+            return;
+        };
+
+        let began_streaming = self
+            .registry
+            .lock()
+            .await
+            .apply_transport_state(transport_path, state);
+
+        if began_streaming && self.settings.auto_activate {
+            tracing::info!(%source, "bluetooth transport started streaming");
+            self.claim_path(source).await;
         }
     }
 }
@@ -527,6 +574,13 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
             }
         }
     }
+
+    // A device only counts as playable once its transport is known, and the
+    // sweep above is where those arrive — so the first pass necessarily saw
+    // none of them. Without this second reconcile a phone that was already
+    // connected when the plugin started would stay unadvertised until some
+    // unrelated BlueZ signal happened along.
+    handler.reconcile(&mut previously_playable).await;
 
     spawn_known_property_watchers(handler, &mut spawned, &tx).await;
 

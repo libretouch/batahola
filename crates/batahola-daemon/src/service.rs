@@ -286,6 +286,21 @@ async fn publish_changes(app: &AppState, before: Published) {
     }
 }
 
+/// Emit `Control1.Suspended` if the flag moved.
+///
+/// Not only `Suspend`/`Resume` business: any activation claims the audio path
+/// and so clears it. A control daemon that mirrors the property to decide
+/// whether the device finished waking would otherwise never see it drop.
+async fn publish_suspended(app: &AppState, before: bool) {
+    if before == app.daemon.suspended().await {
+        return;
+    }
+    let control = ControlService(app.clone());
+    if let Err(err) = control.suspended_changed(&app.emitter).await {
+        tracing::debug!(%err, "failed to emit Suspended change");
+    }
+}
+
 /// Emit `Control1.SourceActivated`, telling control surfaces *why* a source
 /// took the path.
 ///
@@ -402,8 +417,10 @@ impl DaemonService {
     async fn request_activation(&self, plugin_id: &str, source_id: &str) -> bool {
         let _ = plugin_id;
         let before = self.0.daemon.snapshot().await;
+        let was_suspended = self.0.daemon.suspended().await;
         let granted = self.0.daemon.request_activation(source_id).await;
         publish_changes(&self.0, before).await;
+        publish_suspended(&self.0, was_suspended).await;
         if granted {
             announce_activation(&self.0, source_id, ActivationCause::PluginInitiated).await;
         }
@@ -440,12 +457,14 @@ impl ControlService {
     /// Activate a source and load an item within it — how a preset resolves.
     async fn activate_source_item(&self, source_id: &str, item_id: &str) -> zbus::fdo::Result<()> {
         let before = self.0.daemon.snapshot().await;
+        let was_suspended = self.0.daemon.suspended().await;
         self.0
             .daemon
             .activate_source_item(source_id, item_id)
             .await
             .map_err(denial_to_fdo)?;
         publish_changes(&self.0, before).await;
+        publish_suspended(&self.0, was_suspended).await;
         announce_activation(&self.0, source_id, ActivationCause::UserSelected).await;
         Ok(())
     }
@@ -456,22 +475,18 @@ impl ControlService {
     /// amplifier and display; this is only the audio half of it.
     async fn suspend(&self) {
         let before = self.0.daemon.snapshot().await;
+        let was_suspended = self.0.daemon.suspended().await;
         self.0.daemon.suspend().await;
         publish_changes(&self.0, before).await;
-        let control = ControlService(self.0.clone());
-        if let Err(err) = control.suspended_changed(&self.0.emitter).await {
-            tracing::debug!(%err, "failed to emit Suspended change");
-        }
+        publish_suspended(&self.0, was_suspended).await;
     }
 
     async fn resume(&self) {
         let before = self.0.daemon.snapshot().await;
+        let was_suspended = self.0.daemon.suspended().await;
         self.0.daemon.resume().await;
         publish_changes(&self.0, before).await;
-        let control = ControlService(self.0.clone());
-        if let Err(err) = control.suspended_changed(&self.0.emitter).await {
-            tracing::debug!(%err, "failed to emit Suspended change");
-        }
+        publish_suspended(&self.0, was_suspended).await;
         if let Some(active) = self.0.daemon.active_source().await {
             announce_activation(&self.0, active.as_str(), ActivationCause::UserSelected).await;
         }
@@ -484,12 +499,14 @@ impl ControlService {
 
     async fn activate_source(&self, source_id: &str) -> zbus::fdo::Result<()> {
         let before = self.0.daemon.snapshot().await;
+        let was_suspended = self.0.daemon.suspended().await;
         self.0
             .daemon
             .activate_source(source_id)
             .await
             .map_err(denial_to_fdo)?;
         publish_changes(&self.0, before).await;
+        publish_suspended(&self.0, was_suspended).await;
         announce_activation(&self.0, source_id, ActivationCause::UserSelected).await;
         Ok(())
     }

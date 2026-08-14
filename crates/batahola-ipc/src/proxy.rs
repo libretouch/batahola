@@ -97,6 +97,14 @@ pub trait Daemon {
 
     /// Request that this source be made active, e.g. a phone connecting over
     /// Bluetooth. The daemon applies its own arbitration policy and may refuse.
+    ///
+    /// A granted request also clears [`Suspended`], since the source now holds
+    /// the audio path. This is how a device in standby wakes on playback
+    /// starting somewhere it was not asked for: pair it with the
+    /// `SourceActivated` cause to tell that wake apart from one a person
+    /// asked for.
+    ///
+    /// [`Suspended`]: ControlProxy::suspended
     fn request_activation(&self, plugin_id: &str, source_id: &str) -> zbus::Result<bool>;
 }
 
@@ -150,6 +158,11 @@ pub trait Control {
     fn resume(&self) -> zbus::Result<()>;
 
     /// Whether the audio path is currently released.
+    ///
+    /// Set by `Suspend` and cleared by `Resume`, but also cleared by any
+    /// activation — a source claiming the path is by definition holding it.
+    /// The property change is emitted either way, so this can be mirrored
+    /// rather than polled.
     ///
     /// Since protocol 1.2.
     #[zbus(property)]

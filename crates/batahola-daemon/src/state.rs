@@ -530,7 +530,16 @@ impl<L: PluginLink> DaemonState<L> {
     pub async fn request_activation(&self, source_id: &str) -> bool {
         let source = SourceId::new(source_id);
         let routing = { self.registry.lock().await.activate_by_plugin(&source) };
-        self.carry_out(routing).await.is_ok()
+        let granted = self.carry_out(routing).await.is_ok();
+        if granted {
+            // A source that started on its own has taken the path, so the
+            // path is no longer released. Staying "suspended" here would
+            // describe a device that is audibly playing as one whose audio is
+            // shut down, and would leave the control daemon waiting for a
+            // wake that already happened.
+            self.wake().await;
+        }
+        granted
     }
 
     // --- Control1 ------------------------------------------------------
@@ -539,9 +548,23 @@ impl<L: PluginLink> DaemonState<L> {
         let source = SourceId::new(source_id);
         // A person selecting a source implicitly wakes the device: staying
         // suspended would activate the source and then hold nothing.
-        *self.suspended.lock().await = false;
+        self.wake().await;
         let routing = { self.registry.lock().await.activate_by_user(&source) };
         self.carry_out(routing).await
+    }
+
+    /// Clear the suspended flag because something has claimed the audio path.
+    ///
+    /// The source being activated right now is the one to restore, so the
+    /// remembered pre-suspend source is dropped with it. Returns whether the
+    /// daemon had in fact been suspended, so the caller can decide whether
+    /// `Control1.Suspended` needs an emission.
+    async fn wake(&self) -> bool {
+        let was_suspended = { std::mem::replace(&mut *self.suspended.lock().await, false) };
+        if was_suspended {
+            *self.resume_source.lock().await = None;
+        }
+        was_suspended
     }
 
     /// Activate a source and load a specific item within it — how a preset is
@@ -1583,6 +1606,52 @@ mod tests {
         assert_eq!(
             harness.state.active_source().await,
             Some(SourceId::new("cast0"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_claiming_the_path_while_suspended_wakes_it() {
+        // A phone pressing play while the speaker is in standby. The path is
+        // linked and audible either way, so reporting it as still suspended
+        // would strand a control daemon waiting for a wake to complete.
+        let harness = Harness::new();
+        harness.state.suspend().await;
+
+        assert!(harness.state.request_activation("bt0").await);
+
+        assert!(!harness.state.suspended().await);
+        assert_eq!(
+            harness.state.active_source().await,
+            Some(SourceId::new("bt0"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_plugin_activation_leaves_the_path_suspended() {
+        // Only a source that actually took the path has woken anything.
+        let harness = Harness::new();
+        harness.state.suspend().await;
+
+        assert!(!harness.state.request_activation("nonexistent").await);
+
+        assert!(harness.state.suspended().await);
+    }
+
+    #[tokio::test]
+    async fn waking_through_an_activation_forgets_the_pre_suspend_source() {
+        // The source that just claimed the path is the one to restore; a later
+        // Resume must not drag the old one back over it.
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.state.suspend().await;
+
+        assert!(harness.state.request_activation("bt0").await);
+        harness.state.resume().await;
+
+        assert_eq!(
+            harness.state.active_source().await,
+            Some(SourceId::new("bt0")),
+            "resume is a no-op once something else already holds the path"
         );
     }
 

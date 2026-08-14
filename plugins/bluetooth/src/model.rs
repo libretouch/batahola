@@ -199,6 +199,34 @@ impl DeviceState {
     }
 }
 
+/// `org.bluez.MediaTransport1`'s `State`.
+///
+/// A phone that is merely connected sits at `Idle`; the transport only goes
+/// `Active` once it is actually pushing audio at us. That edge — not the
+/// connection — is the moment the speaker should be playing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransportState {
+    /// Connected but not streaming. Also what an unknown state maps to: a
+    /// state we cannot read must not be mistaken for audio arriving.
+    #[default]
+    Idle,
+    /// The stream is being set up; audio has not started.
+    Pending,
+    /// Audio is flowing.
+    Active,
+}
+
+impl TransportState {
+    #[must_use]
+    pub fn from_bluez(value: &str) -> Self {
+        match value {
+            "active" => Self::Active,
+            "pending" => Self::Pending,
+            _ => Self::Idle,
+        }
+    }
+}
+
 /// Tracks every BlueZ device and AVRCP player this plugin currently knows
 /// about, keyed by D-Bus object path — the identity BlueZ itself uses, and
 /// the only one guaranteed stable across `InterfacesAdded`/`Removed` and
@@ -210,10 +238,10 @@ pub struct DeviceRegistry {
     /// device's own path (`.../dev_AA_BB_.../player0`), which is what lets us
     /// associate one with the other without an extra property lookup.
     players: HashSet<String>,
-    /// A2DP `MediaTransport1` object paths, nested below their device just
-    /// like AVRCP players. Their writable `Volume` property is Bluetooth
-    /// absolute volume.
-    transports: HashSet<String>,
+    /// A2DP `MediaTransport1` objects, nested below their device just like
+    /// AVRCP players, each with its last known `State`. Their writable
+    /// `Volume` property is Bluetooth absolute volume.
+    transports: HashMap<String, TransportState>,
 }
 
 impl DeviceRegistry {
@@ -236,7 +264,7 @@ impl DeviceRegistry {
         self.devices.remove(path);
         let prefix = format!("{path}/");
         self.players.retain(|p| !p.starts_with(&prefix));
-        self.transports.retain(|p| !p.starts_with(&prefix));
+        self.transports.retain(|p, _| !p.starts_with(&prefix));
     }
 
     pub fn upsert_player(&mut self, path: impl Into<String>) {
@@ -247,8 +275,23 @@ impl DeviceRegistry {
         self.players.remove(path);
     }
 
+    /// Record a transport, without disturbing a `State` already known for it —
+    /// `InterfacesAdded` and the initial `GetManagedObjects` sweep can both
+    /// land for the same path.
     pub fn upsert_transport(&mut self, path: impl Into<String>) {
-        self.transports.insert(path.into());
+        self.transports.entry(path.into()).or_default();
+    }
+
+    /// Record a transport's `State`, returning whether this is the edge on
+    /// which the phone *started* streaming.
+    ///
+    /// Only the transition into `Active` is that moment. Re-reporting a state
+    /// the transport already had must not claim the audio path again, or a
+    /// device the user has deliberately sent to standby would wake on the
+    /// next property refresh.
+    pub fn apply_transport_state(&mut self, path: &str, state: TransportState) -> bool {
+        let previous = self.transports.insert(path.to_owned(), state);
+        state == TransportState::Active && previous != Some(TransportState::Active)
     }
 
     pub fn remove_transport(&mut self, path: &str) {
@@ -272,7 +315,7 @@ impl DeviceRegistry {
 
     #[must_use]
     pub fn transport_paths(&self) -> Vec<String> {
-        self.transports.iter().cloned().collect()
+        self.transports.keys().cloned().collect()
     }
 
     /// The player nested under `device_path`, if its `MediaPlayer1` has
@@ -302,7 +345,7 @@ impl DeviceRegistry {
     pub fn transport_for_device(&self, device_path: &str) -> Option<&str> {
         let prefix = format!("{device_path}/");
         self.transports
-            .iter()
+            .keys()
             .find(|p| p.starts_with(&prefix))
             .map(String::as_str)
     }
@@ -614,6 +657,66 @@ mod tests {
         assert!(registry.device(device_path).is_none());
         assert!(registry.player_paths().is_empty());
         assert!(registry.transport_paths().is_empty());
+    }
+
+    // --- transport state: the phone starting to stream ---
+
+    #[test]
+    fn a_transport_going_active_is_the_edge_that_claims_the_path() {
+        let mut registry = DeviceRegistry::default();
+        let transport_path = "/org/bluez/hci0/dev_AA/fd0";
+        registry.upsert_transport(transport_path);
+
+        assert!(
+            !registry.apply_transport_state(transport_path, TransportState::Idle),
+            "a connected but silent phone has not started anything"
+        );
+        assert!(registry.apply_transport_state(transport_path, TransportState::Active));
+    }
+
+    #[test]
+    fn a_transport_already_active_does_not_claim_the_path_again() {
+        // Otherwise a property refresh would drag a device the user just sent
+        // to standby straight back out of it.
+        let mut registry = DeviceRegistry::default();
+        let transport_path = "/org/bluez/hci0/dev_AA/fd0";
+        registry.apply_transport_state(transport_path, TransportState::Active);
+
+        assert!(!registry.apply_transport_state(transport_path, TransportState::Active));
+    }
+
+    #[test]
+    fn a_transport_returning_to_active_after_a_pause_claims_the_path_again() {
+        let mut registry = DeviceRegistry::default();
+        let transport_path = "/org/bluez/hci0/dev_AA/fd0";
+        registry.apply_transport_state(transport_path, TransportState::Active);
+        registry.apply_transport_state(transport_path, TransportState::Idle);
+
+        assert!(registry.apply_transport_state(transport_path, TransportState::Active));
+    }
+
+    #[test]
+    fn upserting_a_known_transport_keeps_the_state_it_already_had() {
+        // `InterfacesAdded` and the startup sweep can both deliver the same
+        // path; the second must not look like a fresh idle transport.
+        let mut registry = DeviceRegistry::default();
+        let transport_path = "/org/bluez/hci0/dev_AA/fd0";
+        registry.apply_transport_state(transport_path, TransportState::Active);
+
+        registry.upsert_transport(transport_path);
+
+        assert!(!registry.apply_transport_state(transport_path, TransportState::Active));
+    }
+
+    #[test]
+    fn an_unrecognised_transport_state_counts_as_not_streaming() {
+        assert_eq!(TransportState::from_bluez("active"), TransportState::Active);
+        assert_eq!(
+            TransportState::from_bluez("pending"),
+            TransportState::Pending
+        );
+        assert_eq!(TransportState::from_bluez("idle"), TransportState::Idle);
+        assert_eq!(TransportState::from_bluez("wat"), TransportState::Idle);
     }
 
     #[test]
