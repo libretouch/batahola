@@ -330,7 +330,9 @@ impl DeviceRegistry {
     pub fn playable_paths(&self) -> HashSet<String> {
         self.devices
             .iter()
-            .filter(|(_, state)| state.is_playable())
+            .filter(|(path, state)| {
+                state.is_playable() && self.transport_for_device(path).is_some()
+            })
             .map(|(path, _)| path.clone())
             .collect()
     }
@@ -340,8 +342,11 @@ impl DeviceRegistry {
     #[must_use]
     pub fn sources(&self) -> Vec<SourceDescriptor> {
         self.devices
-            .values()
-            .filter(|state| state.is_playable())
+            .iter()
+            .filter(|(path, state)| {
+                state.is_playable() && self.transport_for_device(path).is_some()
+            })
+            .map(|(_, state)| state)
             .map(DeviceState::descriptor)
             .collect()
     }
@@ -568,10 +573,9 @@ mod tests {
     fn newly_connected_device_appears_in_the_playable_diff() {
         let mut registry = DeviceRegistry::default();
         let previous = registry.playable_paths();
-        registry.upsert_device(
-            "/org/bluez/hci0/dev_AA",
-            DeviceState::from_properties(&device_props()),
-        );
+        let device_path = "/org/bluez/hci0/dev_AA";
+        registry.upsert_device(device_path, DeviceState::from_properties(&device_props()));
+        registry.upsert_transport(format!("{device_path}/fd0"));
 
         let (newly, gone) = diff_playable(&previous, &registry);
         assert_eq!(newly, vec!["/org/bluez/hci0/dev_AA".to_owned()]);
@@ -581,10 +585,9 @@ mod tests {
     #[test]
     fn disconnecting_moves_a_device_from_newly_to_gone() {
         let mut registry = DeviceRegistry::default();
-        registry.upsert_device(
-            "/org/bluez/hci0/dev_AA",
-            DeviceState::from_properties(&device_props()),
-        );
+        let device_path = "/org/bluez/hci0/dev_AA";
+        registry.upsert_device(device_path, DeviceState::from_properties(&device_props()));
+        registry.upsert_transport(format!("{device_path}/fd0"));
         let previous = registry.playable_paths();
 
         registry.apply_device_properties("/org/bluez/hci0/dev_AA", &{
@@ -681,10 +684,9 @@ mod tests {
     #[test]
     fn sources_only_lists_playable_devices() {
         let mut registry = DeviceRegistry::default();
-        registry.upsert_device(
-            "/dev/playable",
-            DeviceState::from_properties(&device_props()),
-        );
+        let playable_path = "/dev/playable";
+        registry.upsert_device(playable_path, DeviceState::from_properties(&device_props()));
+        registry.upsert_transport(format!("{playable_path}/fd0"));
 
         let mut unplayable_props = device_props();
         unplayable_props.insert("Connected".into(), value(false));
@@ -694,5 +696,22 @@ mod tests {
         );
 
         assert_eq!(registry.sources().len(), 1);
+    }
+
+    #[test]
+    fn connected_device_waits_for_an_a2dp_transport() {
+        let mut registry = DeviceRegistry::default();
+        let device_path = "/org/bluez/hci0/dev_AA";
+        registry.upsert_device(device_path, DeviceState::from_properties(&device_props()));
+
+        assert!(registry.sources().is_empty());
+        assert!(registry.playable_paths().is_empty());
+
+        registry.upsert_transport(format!("{device_path}/fd0"));
+        assert_eq!(registry.sources().len(), 1);
+        assert_eq!(
+            registry.playable_paths(),
+            HashSet::from([device_path.to_owned()])
+        );
     }
 }
