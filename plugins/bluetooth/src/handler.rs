@@ -482,6 +482,15 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<PropChange>();
     let mut spawned: HashSet<String> = HashSet::new();
 
+    // Subscribe before taking the snapshot. BlueZ commonly restores paired
+    // devices while this plugin is starting; subscribing afterwards leaves a
+    // gap in which a device is absent from GetManagedObjects and its
+    // InterfacesAdded signal is also lost. The registry upserts below are
+    // idempotent, so an object present in both the snapshot and the queued
+    // signal is harmless.
+    let mut added = om.receive_interfaces_added().await?;
+    let mut removed = om.receive_interfaces_removed().await?;
+
     // Initial sweep. Devices first, so the child-object pass below can resolve
     // each player and transport back to its owning device regardless of the order
     // `GetManagedObjects` happens to enumerate them in.
@@ -520,9 +529,6 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
     }
 
     spawn_known_property_watchers(handler, &mut spawned, &tx).await;
-
-    let mut added = om.receive_interfaces_added().await?;
-    let mut removed = om.receive_interfaces_removed().await?;
 
     loop {
         tokio::select! {
