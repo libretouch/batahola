@@ -30,13 +30,31 @@ impl NodeRegistry {
     /// Record a node appearing. Satisfies any pending match queries this
     /// node now answers, moving them to [`Self::take_newly_matched`].
     pub fn add_node(&mut self, id: u32, props: PropertyMap) {
+        self.match_pending(id, &props);
+        self.nodes.insert(id, props);
+    }
+
+    /// Merge properties learned from a node-info event into an existing node.
+    ///
+    /// PipeWire's registry announcement can contain only a subset of the
+    /// properties later reported by the bound node. Bluetooth addresses are
+    /// one such late property, so updates must also satisfy pending matches.
+    pub fn update_node(&mut self, id: u32, props: PropertyMap) {
+        let Some(existing) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        existing.extend(props);
+        let merged = existing.clone();
+        self.match_pending(id, &merged);
+    }
+
+    fn match_pending(&mut self, id: u32, props: &PropertyMap) {
         let (matched, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|query| properties_match(&props, query));
         self.pending = pending;
         self.newly_matched
             .extend(matched.into_iter().map(|query| (query, id)));
-        self.nodes.insert(id, props);
     }
 
     /// Forget a node that left the registry.
@@ -174,6 +192,32 @@ mod tests {
         assert_eq!(registry.resolve(&query), Some(9));
         // Nothing was pending, so nothing should show up as newly matched.
         assert!(registry.take_newly_matched().is_empty());
+    }
+
+    #[test]
+    fn a_late_property_update_resolves_a_pending_match() {
+        let mut registry = NodeRegistry::new();
+        registry.add_node(9, props(&[("node.name", "bluez_input.phone.2")]));
+        let query = props(&[("api.bluez5.address", "AA:BB")]);
+        assert_eq!(registry.resolve(&query), None);
+
+        registry.update_node(9, props(&[("api.bluez5.address", "AA:BB")]));
+
+        assert_eq!(registry.take_newly_matched(), vec![(query, 9)]);
+        assert_eq!(
+            registry.props(9),
+            Some(&props(&[
+                ("api.bluez5.address", "AA:BB"),
+                ("node.name", "bluez_input.phone.2"),
+            ]))
+        );
+    }
+
+    #[test]
+    fn an_update_for_an_unknown_node_is_ignored() {
+        let mut registry = NodeRegistry::new();
+        registry.update_node(9, props(&[("api.bluez5.address", "AA:BB")]));
+        assert_eq!(registry.props(9), None);
     }
 
     #[test]

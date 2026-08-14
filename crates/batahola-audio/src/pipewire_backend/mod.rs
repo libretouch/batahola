@@ -49,8 +49,8 @@
 
 mod gain;
 mod ports;
-mod route;
 mod registry;
+mod route;
 mod sink;
 
 use std::{
@@ -68,7 +68,7 @@ use pipewire::{
     device::{Device, DeviceListener},
     link::Link,
     main_loop::MainLoopRc,
-    node::Node,
+    node::{Node, NodeListener},
     registry::{GlobalObject, Listener as RegistryListener, RegistryRc},
     spa::{param::ParamType, pod::Pod, utils::dict::DictRef},
     types::ObjectType,
@@ -339,6 +339,9 @@ struct ThreadLocalState {
     /// unsubscribes it.
     device_listeners: Vec<DeviceListener>,
     link_factory: Option<String>,
+    /// Held with each bound node proxy so late node-info property updates are
+    /// observed for as long as the node exists.
+    node_listeners: BTreeMap<u32, NodeListener>,
     node_proxies: BTreeMap<u32, Node>,
     ports: BTreeMap<u32, PortRecord>,
     links: BTreeMap<u32, Vec<Link>>,
@@ -386,6 +389,20 @@ fn on_global(
                 }
             }
             if let Some(node_proxy) = node_proxy {
+                let info_registry = Arc::clone(node_registry);
+                let listener = node_proxy
+                    .add_listener_local()
+                    .info(move |info| {
+                        let props = dict_to_map(info.props());
+                        tracing::debug!(
+                            node = info.id(),
+                            ?props,
+                            "pipewire node properties updated"
+                        );
+                        lock_registry(&info_registry).update_node(info.id(), props);
+                    })
+                    .register();
+                state.node_listeners.insert(global.id, listener);
                 state.node_proxies.insert(global.id, node_proxy);
             }
         }
@@ -461,6 +478,7 @@ fn on_global_remove(
     lock_registry(node_registry).remove_node(id);
 
     let mut state = state.borrow_mut();
+    state.node_listeners.remove(&id);
     state.node_proxies.remove(&id);
     state.ports.remove(&id);
     state.links.remove(&id);
@@ -663,10 +681,9 @@ fn set_master_volume_on(state: &Rc<RefCell<ThreadLocalState>>, gain: f32) -> Res
 
     if let (Some(device_id), Some(route)) = (device_id, route) {
         let state_ref = state.borrow();
-        let proxy = state_ref
-            .device_proxies
-            .get(&device_id)
-            .ok_or_else(|| Error::Audio(format!("device {device_id} is not known to the backend")))?;
+        let proxy = state_ref.device_proxies.get(&device_id).ok_or_else(|| {
+            Error::Audio(format!("device {device_id} is not known to the backend"))
+        })?;
         let bytes = route::route_volume_pod(route, gain, 2);
         let pod = Pod::from_bytes(&bytes)
             .ok_or_else(|| Error::Audio("failed to build the route volume pod".into()))?;
