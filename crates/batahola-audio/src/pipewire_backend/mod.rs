@@ -835,10 +835,11 @@ fn run(
     ready: &mpsc::Sender<Result<SampleRate>>,
 ) {
     match connect(device, rate_hz, force_rate, node_registry) {
-        Ok((main_loop, core, state, sink_rate, _registry, _registry_listener)) => {
+        Ok((main_loop, core, state, sink_rate, registry, registry_listener)) => {
             // A listener borrows its registry proxy rather than owning it,
             // and unregisters itself when dropped. Keep both in this scope for
             // as long as the main loop so late sources (notably A2DP) appear.
+            let registry_keepalive = (registry, registry_listener);
             if ready.send(Ok(sink_rate)).is_err() {
                 // The caller gave up waiting; nothing left to serve.
                 return;
@@ -858,6 +859,7 @@ fn run(
             });
 
             main_loop.run();
+            drop(registry_keepalive);
         }
         Err(err) => {
             let _ = ready.send(Err(err));
