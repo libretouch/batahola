@@ -69,7 +69,7 @@ use pipewire::{
     link::Link,
     main_loop::MainLoopRc,
     node::Node,
-    registry::{GlobalObject, RegistryRc},
+    registry::{GlobalObject, Listener as RegistryListener, RegistryRc},
     spa::{param::ParamType, pod::Pod, utils::dict::DictRef},
     types::ObjectType,
 };
@@ -737,6 +737,7 @@ fn connect(
     CoreRc,
     Rc<RefCell<ThreadLocalState>>,
     SampleRate,
+    RegistryListener,
 )> {
     pipewire::init();
 
@@ -759,7 +760,7 @@ fn connect(
     let listener_device = device.to_owned();
     let remove_state = Rc::clone(&state);
     let remove_node_registry = Arc::clone(node_registry);
-    let _registry_listener = registry_rc
+    let registry_listener = registry_rc
         .add_listener_local()
         .global(move |global| {
             on_global(
@@ -814,7 +815,7 @@ fn connect(
         );
     }
 
-    Ok((main_loop, core, state, sink_rate))
+    Ok((main_loop, core, state, sink_rate, registry_listener))
 }
 
 fn run(
@@ -826,7 +827,10 @@ fn run(
     ready: &mpsc::Sender<Result<SampleRate>>,
 ) {
     match connect(device, rate_hz, force_rate, node_registry) {
-        Ok((main_loop, core, state, sink_rate)) => {
+        Ok((main_loop, core, state, sink_rate, _registry_listener)) => {
+            // PipeWire listeners unregister themselves when dropped. Keep the
+            // registry listener in this scope for as long as the main loop so
+            // sources that appear after startup (notably A2DP) are observed.
             if ready.send(Ok(sink_rate)).is_err() {
                 // The caller gave up waiting; nothing left to serve.
                 return;
