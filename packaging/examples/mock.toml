@@ -1,0 +1,45 @@
+# Settings for the mock source plugin: /etc/batahola/plugins.d/mock.toml
+#
+# For testing only. This plugin exposes an interface that drives the daemon's
+# arbitration from outside, so it has no business on a shipped device.
+#
+# Every field below is the default; a missing file gives a working single
+# source that plays a 440 Hz tone when activated.
+
+# The source id the daemon and any test refer to.
+source_id = "mock"
+display_name = "Mock Source"
+
+# Capability names, lowercase. Groups `local_library` and `live_stream`
+# expand. An unknown name is an error at startup rather than a silently
+# missing capability.
+capabilities = ["play", "pause", "stop"]
+
+# "exclusive" competes for the audio path; "parallel" joins the mix.
+mix = "exclusive"
+
+# 0 follows the daemon's sink rate, which keeps a resampler out of whatever
+# the test is measuring. Set it to force a conversion instead.
+rate_hz = 0
+channels = 2
+
+tone_hz = 440.0
+amplitude = 0.25
+
+# false keeps the plugin usable against `batahola-daemon --audio null`, where
+# there is no graph to create a node in.
+produce_audio = true
+
+# Claim the path as soon as the plugin registers, the way a phone that is
+# already playing when it connects does.
+auto_activate = false
+
+# How many daemon calls the journal keeps for ExpectSequence/Calls.
+journal_capacity = 256
+
+# What clock the source claims, which is what decides the resampling plan:
+#   clockless  the truth — generated on demand, fixed-ratio conversion
+#   remote     impersonate Bluetooth/Connect — adaptive resampling
+#   hardware   impersonate line-in; see shares_mclk
+clock = "clockless"
+shares_mclk = false

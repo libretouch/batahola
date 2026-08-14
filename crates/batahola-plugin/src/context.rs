@@ -42,6 +42,18 @@ impl PluginContext {
         self.sink_rate
     }
 
+    /// The bus connection the SDK opened.
+    ///
+    /// Exposed so a plugin can serve interfaces of its own alongside
+    /// `Source1` — a test-control hook, a vendor extension — instead of
+    /// opening a second connection to the same bus. It already owns the
+    /// plugin's well-known name; any further name has to keep the
+    /// `org.batahola.Plugin` prefix, which is the only prefix the shipped bus
+    /// policy lets a plugin own.
+    pub fn connection(&self) -> &zbus::Connection {
+        self.daemon.inner().connection()
+    }
+
     /// Tell the daemon which PipeWire node carries this source's audio.
     ///
     /// Must be called after creating the node in

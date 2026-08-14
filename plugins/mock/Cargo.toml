@@ -1,0 +1,37 @@
+[package]
+name = "batahola-plugin-mock"
+description = "A controllable mock source plugin for testing Batahola"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Not something an appliance should ever ship: it exposes an interface that
+# drives the daemon's arbitration from outside.
+publish = false
+
+[[bin]]
+name = "batahola-plugin-mock"
+path = "src/main.rs"
+
+[dependencies]
+batahola-core = { workspace = true }
+batahola-ipc = { workspace = true }
+batahola-plugin = { workspace = true }
+zbus = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+async-trait = { workspace = true }
+serde = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# The mock owns the node it produces into, like http-stream and unlike aux or
+# Bluetooth, because the audio is generated in this process.
+pipewire = { workspace = true, features = ["v0_3_44"] }
+
+[dev-dependencies]
+toml = { workspace = true }
+
+[lints]
+workspace = true

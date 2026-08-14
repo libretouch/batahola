@@ -359,6 +359,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "batahola-plugin-mock"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "batahola-core",
+ "batahola-ipc",
+ "batahola-plugin",
+ "pipewire",
+ "serde",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

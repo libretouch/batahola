@@ -37,5 +37,57 @@ cargo test -p <affected-crate>
 cargo clippy -p <affected-crate> --all-targets
 ```
 
-For workspace-wide changes, also run `cargo test --workspace`. PipeWire and
-device-facing code can compile without hardware but may not be runnable locally.
+For workspace-wide changes, also run `cargo test --workspace`.
+
+Building anything that links PipeWire needs its headers and a working
+libclang. Where bindgen cannot find the clang builtin headers, pointing it at
+gcc's works:
+
+```sh
+BINDGEN_EXTRA_CLANG_ARGS="-I/usr/lib/gcc/x86_64-linux-gnu/15/include"
+```
+
+## Testing against a real graph, without hardware
+
+`tools/test-graph.sh up` starts a private PipeWire whose only sink is a
+null-audio-sink, a WirePlumber with every device monitor disabled, a session
+D-Bus, the daemon, and the mock source plugin — all under their own runtime
+directory, so a developer's own audio and session bus are untouched.
+
+The graph is real: real nodes, real ports, real links, the real resampling
+plan. Only the speaker is missing. It is the right place to test routing,
+arbitration, crossfades and volume, and the wrong place to judge how anything
+sounds.
+
+Three things about that rig are load-bearing and easy to lose:
+
+- WirePlumber is not optional. Nothing sets `PortConfig` without it, so the
+  nodes never get ports, and the daemon retries an attach forever against a
+  node with nothing to link.
+- `libpipewire-module-access` and `-metadata` are not optional either.
+  Without them the instance runs perfectly and every client — `pw-dump`,
+  the daemon — hangs after connecting.
+- Use `pw-dump`, not `pw-cli`, in scripts. `pw-cli` does not reliably exit
+  after a one-shot command.
+
+`plugins/mock` is a full source plugin the daemon cannot tell from a real
+one. It records every call the daemon makes into it and exposes that over
+`org.batahola.MockControl1`, so a test drives one side and asserts on the
+other:
+
+```sh
+eval "$(tools/test-graph.sh env)"
+M="org.batahola.Plugin.mock.mock /org/batahola/Plugin/mock/Control"
+busctl --address="$BATAHOLA_BUS_ADDRESS" call $M org.batahola.MockControl1 StartStreaming
+busctl --address="$BATAHOLA_BUS_ADDRESS" call $M org.batahola.MockControl1 Calls
+```
+
+`StartStreaming` is a phone pressing play, `ReportStatus`/`ReportVolume` are
+AVRCP reporting back, and `ExpectSequence` asserts a contiguous run of daemon
+calls. Everything it can do is phrased as something a *source* does; to drive
+the daemon, use `Control1` instead.
+
+A plugin must never hold a lock across a call into the daemon. Activation is
+a round trip — the plugin asks, the daemon calls `Source1.Activate` straight
+back — so a guard held across `request_activation` deadlocks until the
+daemon's call times out, and presents as the activation simply not happening.
