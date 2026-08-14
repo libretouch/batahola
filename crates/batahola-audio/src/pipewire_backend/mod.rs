@@ -737,6 +737,7 @@ fn connect(
     CoreRc,
     Rc<RefCell<ThreadLocalState>>,
     SampleRate,
+    RegistryRc,
     RegistryListener,
 )> {
     pipewire::init();
@@ -815,7 +816,14 @@ fn connect(
         );
     }
 
-    Ok((main_loop, core, state, sink_rate, registry_listener))
+    Ok((
+        main_loop,
+        core,
+        state,
+        sink_rate,
+        registry_rc,
+        registry_listener,
+    ))
 }
 
 fn run(
@@ -827,10 +835,10 @@ fn run(
     ready: &mpsc::Sender<Result<SampleRate>>,
 ) {
     match connect(device, rate_hz, force_rate, node_registry) {
-        Ok((main_loop, core, state, sink_rate, _registry_listener)) => {
-            // PipeWire listeners unregister themselves when dropped. Keep the
-            // registry listener in this scope for as long as the main loop so
-            // sources that appear after startup (notably A2DP) are observed.
+        Ok((main_loop, core, state, sink_rate, _registry, _registry_listener)) => {
+            // A listener borrows its registry proxy rather than owning it,
+            // and unregisters itself when dropped. Keep both in this scope for
+            // as long as the main loop so late sources (notably A2DP) appear.
             if ready.send(Ok(sink_rate)).is_err() {
                 // The caller gave up waiting; nothing left to serve.
                 return;
