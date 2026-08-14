@@ -75,7 +75,9 @@ impl NodeRegistry {
         if let Some(id) = find_matching_node(&self.nodes, query) {
             return Some(id);
         }
-        self.pending.push(query.clone());
+        if !self.pending.contains(query) {
+            self.pending.push(query.clone());
+        }
         None
     }
 
@@ -181,6 +183,18 @@ mod tests {
 
         assert_eq!(registry.take_newly_matched().len(), 1);
         assert!(registry.take_newly_matched().is_empty());
+    }
+
+    #[test]
+    fn registering_the_same_pending_match_twice_resolves_once() {
+        let mut registry = NodeRegistry::new();
+        let query = props(&[("api.bluez5.address", "AA:BB")]);
+        assert_eq!(registry.resolve(&query), None);
+        assert_eq!(registry.resolve(&query), None);
+
+        registry.add_node(9, props(&[("api.bluez5.address", "AA:BB")]));
+
+        assert_eq!(registry.take_newly_matched(), vec![(query, 9)]);
     }
 
     #[test]
