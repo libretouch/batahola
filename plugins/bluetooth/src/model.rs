@@ -174,6 +174,7 @@ impl DeviceState {
             | SourceCapabilities::PAUSE
             | SourceCapabilities::NEXT
             | SourceCapabilities::PREVIOUS
+            | SourceCapabilities::OWN_VOLUME
             | SourceCapabilities::REMOTE_DRIVEN;
 
         let format = StreamFormat {
@@ -209,6 +210,10 @@ pub struct DeviceRegistry {
     /// device's own path (`.../dev_AA_BB_.../player0`), which is what lets us
     /// associate one with the other without an extra property lookup.
     players: HashSet<String>,
+    /// A2DP `MediaTransport1` object paths, nested below their device just
+    /// like AVRCP players. Their writable `Volume` property is Bluetooth
+    /// absolute volume.
+    transports: HashSet<String>,
 }
 
 impl DeviceRegistry {
@@ -231,6 +236,7 @@ impl DeviceRegistry {
         self.devices.remove(path);
         let prefix = format!("{path}/");
         self.players.retain(|p| !p.starts_with(&prefix));
+        self.transports.retain(|p| !p.starts_with(&prefix));
     }
 
     pub fn upsert_player(&mut self, path: impl Into<String>) {
@@ -239,6 +245,14 @@ impl DeviceRegistry {
 
     pub fn remove_player(&mut self, path: &str) {
         self.players.remove(path);
+    }
+
+    pub fn upsert_transport(&mut self, path: impl Into<String>) {
+        self.transports.insert(path.into());
+    }
+
+    pub fn remove_transport(&mut self, path: &str) {
+        self.transports.remove(path);
     }
 
     #[must_use]
@@ -254,6 +268,11 @@ impl DeviceRegistry {
     #[must_use]
     pub fn player_paths(&self) -> Vec<String> {
         self.players.iter().cloned().collect()
+    }
+
+    #[must_use]
+    pub fn transport_paths(&self) -> Vec<String> {
+        self.transports.iter().cloned().collect()
     }
 
     /// The player nested under `device_path`, if its `MediaPlayer1` has
@@ -276,6 +295,23 @@ impl DeviceRegistry {
         self.devices
             .iter()
             .find(|(path, _)| player_path.starts_with(&format!("{path}/")))
+            .map(|(path, state)| (path.as_str(), state))
+    }
+
+    #[must_use]
+    pub fn transport_for_device(&self, device_path: &str) -> Option<&str> {
+        let prefix = format!("{device_path}/");
+        self.transports
+            .iter()
+            .find(|p| p.starts_with(&prefix))
+            .map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn device_for_transport(&self, transport_path: &str) -> Option<(&str, &DeviceState)> {
+        self.devices
+            .iter()
+            .find(|(path, _)| transport_path.starts_with(&format!("{path}/")))
             .map(|(path, state)| (path.as_str(), state))
     }
 
@@ -458,10 +494,7 @@ mod tests {
         assert!(caps.contains(SourceCapabilities::NEXT));
         assert!(caps.contains(SourceCapabilities::PREVIOUS));
         assert!(caps.is_remote_driven());
-        assert!(
-            !caps.owns_volume(),
-            "MVP leaves volume to the graph, not AVRCP absolute volume"
-        );
+        assert!(caps.owns_volume());
         assert_eq!(descriptor.default_mix(), MixMode::Exclusive);
         assert_eq!(descriptor.display_name, "Bernhard's Phone");
     }
@@ -571,11 +604,29 @@ mod tests {
         let device_path = "/org/bluez/hci0/dev_AA";
         registry.upsert_device(device_path, DeviceState::from_properties(&device_props()));
         registry.upsert_player(format!("{device_path}/player0"));
+        registry.upsert_transport(format!("{device_path}/fd0"));
 
         registry.remove_device(device_path);
 
         assert!(registry.device(device_path).is_none());
         assert!(registry.player_paths().is_empty());
+        assert!(registry.transport_paths().is_empty());
+    }
+
+    #[test]
+    fn transport_is_associated_with_its_device_in_either_direction() {
+        let mut registry = DeviceRegistry::default();
+        let device_path = "/org/bluez/hci0/dev_AA";
+        let transport_path = format!("{device_path}/fd0");
+        registry.upsert_transport(transport_path.clone());
+        registry.upsert_device(device_path, DeviceState::from_properties(&device_props()));
+
+        assert_eq!(
+            registry.transport_for_device(device_path),
+            Some(transport_path.as_str())
+        );
+        let (found_path, _) = registry.device_for_transport(&transport_path).unwrap();
+        assert_eq!(found_path, device_path);
     }
 
     #[test]

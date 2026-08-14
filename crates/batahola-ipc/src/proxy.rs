@@ -87,6 +87,14 @@ pub trait Daemon {
     /// playback without asking us first.
     fn report_status(&self, plugin_id: &str, source_id: &str, status: u8) -> zbus::Result<()>;
 
+    /// Report a source-owned volume change initiated outside the daemon.
+    ///
+    /// Only meaningful for an active source advertising `OWN_VOLUME`, such
+    /// as a phone changing Bluetooth absolute volume.
+    ///
+    /// Since protocol 1.3.
+    fn report_volume(&self, plugin_id: &str, source_id: &str, volume: f64) -> zbus::Result<()>;
+
     /// Request that this source be made active, e.g. a phone connecting over
     /// Bluetooth. The daemon applies its own arbitration policy and may refuse.
     fn request_activation(&self, plugin_id: &str, source_id: &str) -> zbus::Result<bool>;

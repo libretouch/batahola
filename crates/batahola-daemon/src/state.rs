@@ -498,6 +498,34 @@ impl<L: PluginLink> DaemonState<L> {
         applies
     }
 
+    /// Apply a volume report from the active source when that source owns
+    /// volume. This updates control surfaces without echoing the value back to
+    /// the plugin that originated it.
+    pub async fn report_volume(&self, source_id: &str, volume: f64) -> bool {
+        let source = SourceId::new(source_id);
+        let applies = {
+            let registry = self.registry.lock().await;
+            registry.active() == Some(&source)
+                && registry
+                    .source(&source)
+                    .is_some_and(|entry| entry.capabilities().owns_volume())
+        };
+        if applies && volume.is_finite() {
+            #[allow(clippy::cast_possible_truncation)]
+            let volume = Volume::saturating(volume as f32);
+            let mut published = self.published.lock().await;
+            // Muting an OWN_VOLUME source sends zero to it. Ignore that
+            // reflected transport value so unmute can restore the remembered
+            // level instead of permanently replacing it with zero.
+            if published.muted {
+                return false;
+            }
+            published.volume = volume;
+            return true;
+        }
+        false
+    }
+
     /// A plugin claiming the path. Returns whether it was granted.
     pub async fn request_activation(&self, source_id: &str) -> bool {
         let source = SourceId::new(source_id);
@@ -849,13 +877,18 @@ impl<L: PluginLink> DaemonState<L> {
         }
 
         if grant.mix == MixMode::Exclusive {
-            let mut published = self.published.lock().await;
-            published.active_source = Some(grant.source.clone());
-            published.status = PlaybackStatus::Playing;
+            {
+                let mut published = self.published.lock().await;
+                published.active_source = Some(grant.source.clone());
+                published.status = PlaybackStatus::Playing;
+                if grant.changed {
+                    // A newly-linked source has not reported metadata yet; stale
+                    // metadata from whatever it replaced must not linger.
+                    published.metadata = TrackMetadata::default();
+                }
+            }
             if grant.changed {
-                // A newly-linked source has not reported metadata yet; stale
-                // metadata from whatever it replaced must not linger.
-                published.metadata = TrackMetadata::default();
+                self.apply_volume_after_source_change().await;
             }
         }
 
@@ -987,6 +1020,47 @@ impl<L: PluginLink> DaemonState<L> {
         let source = registry.active()?.clone();
         let plugin = registry.source(&source)?.plugin.clone();
         Some((plugin, source))
+    }
+
+    /// Re-route the remembered volume when source ownership changes. An
+    /// `OWN_VOLUME` source already attenuates its samples, so its graph edge
+    /// must be unity; an ordinary source receives the remembered level on the
+    /// speaker route.
+    async fn apply_volume_after_source_change(&self) {
+        let (effective, owner) = {
+            let published = self.published.lock().await;
+            (
+                published.effective_volume(),
+                published.active_source.clone(),
+            )
+        };
+        let Some(source) = owner else { return };
+        let source_owner = {
+            self.registry
+                .lock()
+                .await
+                .source(&source)
+                .map(|entry| (entry.plugin.clone(), entry.capabilities().owns_volume()))
+        };
+        let Some((plugin, owns_volume)) = source_owner else {
+            return;
+        };
+
+        if owns_volume {
+            {
+                let mut backend = self.backend.lock().await;
+                if let Err(err) = backend.set_master_volume(Volume::FULL) {
+                    tracing::warn!(%err, "failed to set unity master volume");
+                }
+            }
+            let result = self.link.set_volume(&plugin, &source, effective).await;
+            log_link_error(result, "set_volume", &source);
+        } else {
+            let mut backend = self.backend.lock().await;
+            if let Err(err) = backend.set_master_volume(effective) {
+                tracing::warn!(%err, "failed to set master volume");
+            }
+        }
     }
 
     async fn sources_owned_by(&self, plugin: &PluginId) -> Vec<SourceId> {
@@ -1757,11 +1831,14 @@ mod tests {
 
         assert_eq!(
             h.link.events(),
-            vec![Event::Activate(
-                PluginId::new("bluetooth"),
-                SourceId::new("bt0"),
-                ActivationCause::PluginInitiated
-            )],
+            vec![
+                Event::Activate(
+                    PluginId::new("bluetooth"),
+                    SourceId::new("bt0"),
+                    ActivationCause::PluginInitiated
+                ),
+                Event::SetVolume(PluginId::new("bluetooth"), SourceId::new("bt0"), 0.5),
+            ],
             "already playing; a redundant play command must not be sent"
         );
     }
@@ -1947,6 +2024,11 @@ mod tests {
     async fn volume_for_an_own_volume_source_is_forwarded_instead_of_applied_in_the_graph() {
         let h = Harness::new();
         h.state.activate_source("bt0").await.unwrap();
+        assert_eq!(
+            *h.master_volume.lock().unwrap(),
+            Volume::FULL,
+            "the graph edge must be unity for a source that attenuates itself"
+        );
         let before = *h.master_volume.lock().unwrap();
 
         h.state.set_volume(0.6).await;
@@ -1960,6 +2042,50 @@ mod tests {
             PluginId::new("bluetooth"),
             SourceId::new("bt0"),
             0.6
+        )));
+    }
+
+    #[tokio::test]
+    async fn active_own_volume_source_can_report_a_remote_change_without_echo() {
+        let h = Harness::new();
+        h.state.activate_source("bt0").await.unwrap();
+        let events_before = h.link.events().len();
+
+        assert!(h.state.report_volume("bt0", 0.25).await);
+
+        assert!((h.state.volume().await - 0.25).abs() < 1e-6);
+        assert_eq!(h.link.events().len(), events_before);
+        assert_eq!(*h.master_volume.lock().unwrap(), Volume::FULL);
+    }
+
+    #[tokio::test]
+    async fn remote_volume_from_an_inactive_or_graph_owned_source_is_ignored() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        let before = h.state.volume().await;
+
+        assert!(!h.state.report_volume("bt0", 0.1).await);
+        assert!(!h.state.report_volume("cast0", 0.1).await);
+        assert!(!h.state.report_volume("cast0", f64::NAN).await);
+
+        assert!((h.state.volume().await - before).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn reflected_zero_while_muted_does_not_erase_the_remembered_volume() {
+        let h = Harness::new();
+        h.state.activate_source("bt0").await.unwrap();
+        h.state.set_volume(0.25).await;
+        h.state.set_muted(true).await;
+
+        assert!(!h.state.report_volume("bt0", 0.0).await);
+        assert!((h.state.volume().await - 0.25).abs() < 1e-6);
+
+        h.state.set_muted(false).await;
+        assert!(h.link.events().contains(&Event::SetVolume(
+            PluginId::new("bluetooth"),
+            SourceId::new("bt0"),
+            0.25
         )));
     }
 

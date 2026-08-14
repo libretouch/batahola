@@ -16,7 +16,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use batahola_core::{ActivationCause, Error as CoreError, Result as CoreResult, SourceId};
+use batahola_core::{ActivationCause, Error as CoreError, Result as CoreResult, SourceId, Volume};
 use batahola_ipc::SourceDescriptor;
 use batahola_plugin::SourceHandler;
 use futures_util::StreamExt;
@@ -24,7 +24,7 @@ use tokio::sync::{Mutex, mpsc};
 use zbus::Connection;
 
 use crate::{
-    bluez::MediaPlayer1Proxy,
+    bluez::{MediaPlayer1Proxy, MediaTransport1Proxy},
     model::{
         DeviceRegistry, DeviceState, PropMap, diff_playable, status_from_avrcp, track_from_bluez,
     },
@@ -34,7 +34,9 @@ use crate::{
 
 const DEVICE_INTERFACE: &str = "org.bluez.Device1";
 const PLAYER_INTERFACE: &str = "org.bluez.MediaPlayer1";
+const TRANSPORT_INTERFACE: &str = "org.bluez.MediaTransport1";
 const BLUEZ_SERVICE: &str = "org.bluez";
+const ABSOLUTE_VOLUME_MAX: u16 = 127;
 
 fn unsupported(source: &SourceId, capability: &'static str) -> CoreError {
     CoreError::Unsupported {
@@ -85,6 +87,20 @@ impl BluetoothHandler {
 
     async fn player_proxy(&self, path: &str) -> zbus::Result<MediaPlayer1Proxy<'static>> {
         MediaPlayer1Proxy::builder(&self.system_bus)
+            .destination(BLUEZ_SERVICE)?
+            .path(path.to_owned())?
+            .build()
+            .await
+    }
+
+    async fn transport_path_for_source(&self, source: &SourceId) -> Option<String> {
+        let registry = self.registry.lock().await;
+        let device = registry.device_path_for_source(source)?;
+        registry.transport_for_device(device).map(str::to_owned)
+    }
+
+    async fn transport_proxy(&self, path: &str) -> zbus::Result<MediaTransport1Proxy<'static>> {
+        MediaTransport1Proxy::builder(&self.system_bus)
             .destination(BLUEZ_SERVICE)?
             .path(path.to_owned())?
             .build()
@@ -149,6 +165,10 @@ impl BluetoothHandler {
                 self.handle_player_change(&change.path, &change.changed)
                     .await;
             }
+            TRANSPORT_INTERFACE => {
+                self.handle_transport_change(&change.path, &change.changed)
+                    .await;
+            }
             _ => {}
         }
     }
@@ -188,6 +208,28 @@ impl BluetoothHandler {
                 .await
         {
             tracing::warn!(%err, %source_id, "report_metadata failed");
+        }
+    }
+
+    async fn handle_transport_change(&self, transport_path: &str, changed: &PropMap) {
+        let Some(volume) = changed
+            .get("Volume")
+            .and_then(|value| value.try_clone().ok())
+            .and_then(|value| u16::try_from(value).ok())
+        else {
+            return;
+        };
+        let source = {
+            self.registry
+                .lock()
+                .await
+                .device_for_transport(transport_path)
+                .map(|(_, device)| device.source_id())
+        };
+        let Some(source) = source else { return };
+        let volume = f64::from(volume.min(ABSOLUTE_VOLUME_MAX)) / f64::from(ABSOLUTE_VOLUME_MAX);
+        if let Err(err) = self.push.report_volume(&source, volume).await {
+            tracing::warn!(%err, %source, "report_volume failed");
         }
     }
 }
@@ -309,6 +351,23 @@ impl SourceHandler for BluetoothHandler {
             .map_err(|_| unsupported(source, "previous"))
     }
 
+    async fn set_volume(&self, source: &SourceId, volume: Volume) -> CoreResult<()> {
+        let path = self
+            .transport_path_for_source(source)
+            .await
+            .ok_or_else(|| unsupported(source, "set_volume"))?;
+        let proxy = self
+            .transport_proxy(&path)
+            .await
+            .map_err(|_| unsupported(source, "set_volume"))?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let absolute = (volume.get() * f32::from(ABSOLUTE_VOLUME_MAX)).round() as u16;
+        proxy
+            .set_volume(absolute)
+            .await
+            .map_err(|_| unsupported(source, "set_volume"))
+    }
+
     async fn position(&self, source: &SourceId) -> CoreResult<Duration> {
         let Some(path) = self.player_path_for_source(source).await else {
             return Ok(Duration::ZERO);
@@ -386,6 +445,24 @@ async fn run_property_watcher(
     Ok(())
 }
 
+async fn spawn_known_property_watchers(
+    handler: &BluetoothHandler,
+    spawned: &mut HashSet<String>,
+    tx: &mpsc::UnboundedSender<PropChange>,
+) {
+    let registry = handler.registry.lock().await;
+    let paths = registry
+        .device_paths()
+        .into_iter()
+        .chain(registry.player_paths())
+        .chain(registry.transport_paths());
+    for path in paths {
+        if spawned.insert(path.clone()) {
+            spawn_property_watcher(&handler.system_bus, path, tx.clone());
+        }
+    }
+}
+
 /// Run until the BlueZ connection is lost. `batahola_plugin::run` (driven
 /// separately, see `main`) keeps the process alive regardless — this task
 /// losing its connection means no more device updates, not process exit.
@@ -405,8 +482,8 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<PropChange>();
     let mut spawned: HashSet<String> = HashSet::new();
 
-    // Initial sweep. Devices first, so the player pass below can resolve
-    // each player back to its owning device regardless of the order
+    // Initial sweep. Devices first, so the child-object pass below can resolve
+    // each player and transport back to its owning device regardless of the order
     // `GetManagedObjects` happens to enumerate them in.
     let objects = om.get_managed_objects().await?;
     for (path, interfaces) in &objects {
@@ -435,20 +512,14 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
                 // launched should not have to change state again before its
                 // metadata shows up.
                 handler.handle_player_change(&path, props).await;
+            } else if interface.as_str() == TRANSPORT_INTERFACE {
+                handler.registry.lock().await.upsert_transport(path.clone());
+                handler.handle_transport_change(&path, props).await;
             }
         }
     }
 
-    for path in handler.registry.lock().await.device_paths() {
-        if spawned.insert(path.clone()) {
-            spawn_property_watcher(&handler.system_bus, path, tx.clone());
-        }
-    }
-    for path in handler.registry.lock().await.player_paths() {
-        if spawned.insert(path.clone()) {
-            spawn_property_watcher(&handler.system_bus, path, tx.clone());
-        }
-    }
+    spawn_known_property_watchers(handler, &mut spawned, &tx).await;
 
     let mut added = om.receive_interfaces_added().await?;
     let mut removed = om.receive_interfaces_removed().await?;
@@ -470,6 +541,10 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
                             handler.registry.lock().await.upsert_player(path.clone());
                             handler.handle_player_change(&path, &owned).await;
                         }
+                        TRANSPORT_INTERFACE => {
+                            handler.registry.lock().await.upsert_transport(path.clone());
+                            handler.handle_transport_change(&path, &owned).await;
+                        }
                         _ => {}
                     }
                 }
@@ -485,10 +560,12 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
 
                 let mut is_device = false;
                 let mut is_player = false;
+                let mut is_transport = false;
                 for interface in args.interfaces().iter() {
                     match interface.as_str() {
                         DEVICE_INTERFACE => is_device = true,
                         PLAYER_INTERFACE => is_player = true,
+                        TRANSPORT_INTERFACE => is_transport = true,
                         _ => {}
                     }
                 }
@@ -499,6 +576,8 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
                     handler.registry.lock().await.remove_device(&path);
                 } else if is_player {
                     handler.registry.lock().await.remove_player(&path);
+                } else if is_transport {
+                    handler.registry.lock().await.remove_transport(&path);
                 }
                 handler.reconcile(&mut previously_playable).await;
             }

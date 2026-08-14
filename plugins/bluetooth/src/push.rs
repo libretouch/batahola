@@ -114,6 +114,12 @@ impl DaemonPush {
             .await
     }
 
+    pub async fn report_volume(&self, source: &SourceId, volume: f64) -> zbus::Result<()> {
+        self.daemon
+            .report_volume(self.plugin_id.as_str(), source.as_str(), volume)
+            .await
+    }
+
     /// Returns whether the daemon granted activation; a plugin must not
     /// assume it now owns the audio path just because it asked.
     pub async fn request_activation(&self, source: &SourceId) -> zbus::Result<bool> {

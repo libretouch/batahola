@@ -24,3 +24,14 @@ pub trait MediaPlayer1 {
     #[zbus(property)]
     fn position(&self) -> zbus::Result<u32>;
 }
+
+/// The A2DP transport whose `Volume` property carries AVRCP absolute volume
+/// on BlueZ's human-facing 0..=127 scale.
+#[zbus::proxy(interface = "org.bluez.MediaTransport1", default_service = "org.bluez")]
+pub trait MediaTransport1 {
+    #[zbus(property)]
+    fn volume(&self) -> zbus::Result<u16>;
+
+    #[zbus(property)]
+    fn set_volume(&self, volume: u16) -> zbus::Result<()>;
+}

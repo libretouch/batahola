@@ -187,7 +187,7 @@ handshake produces silence — much harder to diagnose than a refusal to start.
 
 313 tests, clippy clean at pedantic level.
 
-Complete and tested: the domain model, wire protocol (1.2), resampling policy,
+Complete and tested: the domain model, wire protocol (1.3), resampling policy,
 routing policy, crossfades, configuration with third-party drop-in merging, the
 null backend, the daemon's `Daemon1`/`Control1` service with grant execution
 and fade driving, the PipeWire backend (registry, per-channel linking, gain

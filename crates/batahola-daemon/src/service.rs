@@ -257,13 +257,18 @@ fn denial_to_fdo(denial: Denial) -> zbus::fdo::Error {
 }
 
 /// Emit `Control1.PropertiesChanged` for whatever actually changed between
-/// `before` and the state now. `Volume` and `Muted` are not diffed here: they
-/// only ever change through their own property setters, which the `zbus`
-/// interface macro already emits for on its own.
+/// `before` and the state now. `Muted` only changes through its property
+/// setter, which the `zbus` interface macro emits for on its own. Volume can
+/// also arrive from an `OWN_VOLUME` source, so it is diffed here.
 async fn publish_changes(app: &AppState, before: Published) {
     let after = app.daemon.snapshot().await;
     let control = ControlService(app.clone());
 
+    if before.volume != after.volume
+        && let Err(err) = control.volume_changed(&app.emitter).await
+    {
+        tracing::debug!(%err, "failed to emit Volume change");
+    }
     if before.status != after.status
         && let Err(err) = control.status_changed(&app.emitter).await
     {
@@ -380,6 +385,15 @@ impl DaemonService {
             .daemon
             .report_status(source_id, decode_status(status))
             .await;
+        if changed {
+            publish_changes(&self.0, before).await;
+        }
+    }
+
+    async fn report_volume(&self, plugin_id: &str, source_id: &str, volume: f64) {
+        let _ = plugin_id;
+        let before = self.0.daemon.snapshot().await;
+        let changed = self.0.daemon.report_volume(source_id, volume).await;
         if changed {
             publish_changes(&self.0, before).await;
         }

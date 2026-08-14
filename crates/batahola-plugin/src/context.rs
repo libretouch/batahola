@@ -115,6 +115,13 @@ impl PluginContext {
             .await
     }
 
+    /// Report a source-owned volume change initiated outside the daemon.
+    pub async fn report_volume(&self, source: &SourceId, volume: f64) -> Result<(), zbus::Error> {
+        self.daemon
+            .report_volume(self.plugin_id.as_str(), source.as_str(), volume)
+            .await
+    }
+
     /// Ask to be made the active source.
     ///
     /// Returns whether the daemon agreed; it applies its own arbitration and
