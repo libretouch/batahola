@@ -274,6 +274,10 @@ impl SourceHandler for MockHandler {
         self.shared
             .record(format!("set_volume:{source}:{:.4}", volume.get()))
             .await;
+        let delay = self.shared.settings.set_volume_delay_ms;
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         let flags = self
             .shared
             .settings

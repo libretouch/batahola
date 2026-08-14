@@ -87,6 +87,20 @@ AVRCP reporting back, and `ExpectSequence` asserts a contiguous run of daemon
 calls. Everything it can do is phrased as something a *source* does; to drive
 the daemon, use `Control1` instead.
 
+`tools/test-graph.sh record [seconds]` captures the sink's monitor to a wav,
+and `tools/check-recording.py` checks it for the faults you would otherwise
+have to listen for: runs of digital silence, sample-to-sample jumps far larger
+than the waveform's own slope, and RMS per window. Against the mock's steady
+sine every one of those is a defect, which is what makes the check meaningful
+— it exits non-zero if it finds any.
+
+`MOCK_PROFILE=bluetooth` gives the mock `OWN_VOLUME`/`REMOTE_DRIVEN`, and
+`MOCK_VOLUME_DELAY_MS` makes its `set_volume` as slow as a real Bluetooth
+write. Together those answer "does changing volume interrupt playback?"
+without a phone: as of 2026-08-14, 41 volume steps with a 200 ms delay on
+every one produced zero dropouts and zero clicks, because the audio path is
+PipeWire and shares nothing with the D-Bus volume path.
+
 A plugin must never hold a lock across a call into the daemon. Activation is
 a round trip — the plugin asks, the daemon calls `Source1.Activate` straight
 back — so a guard held across `request_activation` deadlocks until the

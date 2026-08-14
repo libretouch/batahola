@@ -11,10 +11,15 @@
 # crossfades, arbitration and volume, and the wrong place to judge how
 # anything sounds.
 #
-#   tools/test-graph.sh up          start it, print how to talk to it
-#   tools/test-graph.sh env         shell exports to drive it from elsewhere
-#   tools/test-graph.sh status      graph and daemon state
-#   tools/test-graph.sh down        stop everything
+#   tools/test-graph.sh up            start it, print how to talk to it
+#   tools/test-graph.sh env           shell exports to drive it from elsewhere
+#   tools/test-graph.sh status        graph and daemon state
+#   tools/test-graph.sh record [s]    capture the sink monitor to a wav
+#   tools/test-graph.sh down          stop everything
+#
+# MOCK_PROFILE=bluetooth gives the mock the capabilities the Bluetooth plugin
+# advertises (OWN_VOLUME, REMOTE_DRIVEN), which is what selects the daemon's
+# forward-the-level volume path instead of the attenuate-in-the-graph one.
 #
 # Everything it starts is logged under $BATAHOLA_TEST_DIR (default
 # /tmp/batahola-test).
@@ -24,6 +29,12 @@ DIR="${BATAHOLA_TEST_DIR:-/tmp/batahola-test}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SINK_NAME="batahola.test.sink"
 SINK_RATE="${BATAHOLA_TEST_RATE:-48000}"
+# Quoted TOML strings; "bluetooth" is the shorthand for what the Bluetooth
+# plugin actually advertises.
+case "${MOCK_PROFILE:-plain}" in
+bluetooth) MOCK_CAPS='"play", "pause", "own_volume", "remote_driven"' ;;
+*) MOCK_CAPS='"play", "pause", "stop", "next", "previous"' ;;
+esac
 export PIPEWIRE_RUNTIME_DIR="$DIR/pipewire"
 export XDG_RUNTIME_DIR="$DIR/run"
 
@@ -215,10 +226,17 @@ force_rate = false
 quantum_frames = 1024
 EOF
 
-    cat >"$DIR/plugins.d/mock.toml" <<'EOF'
+    # Capabilities decide which volume path the daemon takes, so they have to
+    # be settable: an OWN_VOLUME source is forwarded its level and must not be
+    # attenuated in the graph, everything else is attenuated in the graph and
+    # never forwarded. Testing the Bluetooth path means the former.
+    cat >"$DIR/plugins.d/mock.toml" <<EOF
 source_id = "mock"
 display_name = "Mock Source"
-capabilities = ["play", "pause", "stop", "next", "previous"]
+capabilities = [$MOCK_CAPS]
+tone_hz = ${MOCK_TONE_HZ:-440.0}
+amplitude = ${MOCK_AMPLITUDE:-0.5}
+set_volume_delay_ms = ${MOCK_VOLUME_DELAY_MS:-0}
 EOF
 
     echo "starting batahola-daemon"
@@ -256,6 +274,30 @@ env_cmd() {
     echo "export BATAHOLA_BUS_ADDRESS='$(bus_address)'"
 }
 
+# Record what actually reaches the sink.
+#
+# The null sink discards its input but still exposes monitor ports, so a
+# capture stream on them sees exactly the samples the speaker would have
+# played. That is the only way to check a claim about how something *sounds*
+# without a speaker in the room.
+record() {
+    seconds="${1:-5}"
+    out="${2:-$DIR/capture.wav}"
+    need pw-record
+    echo "recording ${seconds}s of $SINK_NAME to $out"
+    timeout "$((seconds + 5))" pw-record \
+        --target "$SINK_NAME" --rate "$SINK_RATE" --channels 2 --format f32 \
+        "$out" >"$DIR/record.log" 2>&1 &
+    recorder=$!
+    sleep "$seconds"
+    kill -INT "$recorder" 2>/dev/null || true
+    wait "$recorder" 2>/dev/null || true
+    ls -l "$out" 2>/dev/null || {
+        echo "nothing was recorded; see $DIR/record.log" >&2
+        return 1
+    }
+}
+
 status() {
     echo "== audio nodes =="
     nodes || true
@@ -281,9 +323,10 @@ case "${1:-up}" in
 up) up ;;
 env) env_cmd ;;
 status) status ;;
+record) shift; record "$@" ;;
 down) down ;;
 *)
-    echo "usage: $0 {up|env|status|down}" >&2
+    echo "usage: $0 {up|env|status|record [seconds] [file]|down}" >&2
     exit 2
     ;;
 esac

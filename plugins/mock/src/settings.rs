@@ -64,6 +64,15 @@ pub struct Settings {
     /// Only read for `clock = "hardware"`: whether the pretended capture
     /// device shares the DAC's master clock, which is the aux fast path.
     pub shares_mclk: bool,
+
+    /// Delay every `set_volume` by this long before answering.
+    ///
+    /// Fault injection, for the question "does a slow volume sink interrupt
+    /// playback?". A Bluetooth volume write is a D-Bus round trip into
+    /// bluetoothd and then an AVRCP frame to the phone, so it is orders of
+    /// magnitude slower than a graph gain change; this makes that
+    /// reproducible without a phone.
+    pub set_volume_delay_ms: u64,
 }
 
 impl Default for Settings {
@@ -82,6 +91,7 @@ impl Default for Settings {
             journal_capacity: 256,
             clock: "clockless".to_owned(),
             shares_mclk: false,
+            set_volume_delay_ms: 0,
         }
     }
 }

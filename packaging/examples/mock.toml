@@ -43,3 +43,10 @@ journal_capacity = 256
 #   hardware   impersonate line-in; see shares_mclk
 clock = "clockless"
 shares_mclk = false
+
+# Fault injection: delay every set_volume by this long before answering. A
+# Bluetooth volume write is a D-Bus round trip into bluetoothd and then an
+# AVRCP frame to the phone, so it is far slower than a graph gain change.
+# This reproduces that without a phone, to answer "does a slow volume sink
+# interrupt playback?".
+set_volume_delay_ms = 0
