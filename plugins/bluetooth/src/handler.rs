@@ -253,6 +253,8 @@ impl BluetoothHandler {
     /// `Status` cannot stand in for it: the daemon ignores status reports
     /// from a source that is not currently active, which in standby is all
     /// of them.
+    ///
+    /// See [`TransportState::is_streaming`] for why `Pending` has to count.
     async fn handle_transport_state(
         &self,
         transport_path: &str,

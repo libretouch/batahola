@@ -201,16 +201,17 @@ impl DeviceState {
 
 /// `org.bluez.MediaTransport1`'s `State`.
 ///
-/// A phone that is merely connected sits at `Idle`; the transport only goes
-/// `Active` once it is actually pushing audio at us. That edge — not the
-/// connection — is the moment the speaker should be playing.
+/// A phone that is merely connected sits at `Idle`; the transport leaves it
+/// when the phone starts sending. That edge — not the connection — is the
+/// moment the speaker should be playing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TransportState {
     /// Connected but not streaming. Also what an unknown state maps to: a
     /// state we cannot read must not be mistaken for audio arriving.
     #[default]
     Idle,
-    /// The stream is being set up; audio has not started.
+    /// The phone has started the stream and BlueZ is waiting for this end to
+    /// take the file descriptor.
     Pending,
     /// Audio is flowing.
     Active,
@@ -224,6 +225,18 @@ impl TransportState {
             "pending" => Self::Pending,
             _ => Self::Idle,
         }
+    }
+
+    /// Whether the phone is sending, or trying to.
+    ///
+    /// `Pending` counts. On a speaker in standby it is the *only* state that
+    /// ever appears: PipeWire acquires the transport when something drains
+    /// the node, nothing drains it until the source is activated, and the
+    /// source is not activated until this says the phone started. Waiting for
+    /// `Active` here would wait forever.
+    #[must_use]
+    pub fn is_streaming(self) -> bool {
+        matches!(self, Self::Pending | Self::Active)
     }
 }
 
@@ -285,13 +298,14 @@ impl DeviceRegistry {
     /// Record a transport's `State`, returning whether this is the edge on
     /// which the phone *started* streaming.
     ///
-    /// Only the transition into `Active` is that moment. Re-reporting a state
-    /// the transport already had must not claim the audio path again, or a
-    /// device the user has deliberately sent to standby would wake on the
-    /// next property refresh.
+    /// Only the transition out of a non-streaming state is that moment.
+    /// `Pending` to `Active` is the same stream continuing, and re-reporting a
+    /// state the transport already had must not claim the audio path again,
+    /// or a device the user has deliberately sent to standby would wake on
+    /// the next property refresh.
     pub fn apply_transport_state(&mut self, path: &str, state: TransportState) -> bool {
         let previous = self.transports.insert(path.to_owned(), state);
-        state == TransportState::Active && previous != Some(TransportState::Active)
+        state.is_streaming() && !previous.is_some_and(TransportState::is_streaming)
     }
 
     pub fn remove_transport(&mut self, path: &str) {
@@ -662,7 +676,7 @@ mod tests {
     // --- transport state: the phone starting to stream ---
 
     #[test]
-    fn a_transport_going_active_is_the_edge_that_claims_the_path() {
+    fn a_transport_leaving_idle_is_the_edge_that_claims_the_path() {
         let mut registry = DeviceRegistry::default();
         let transport_path = "/org/bluez/hci0/dev_AA/fd0";
         registry.upsert_transport(transport_path);
@@ -672,6 +686,27 @@ mod tests {
             "a connected but silent phone has not started anything"
         );
         assert!(registry.apply_transport_state(transport_path, TransportState::Active));
+    }
+
+    #[test]
+    fn pending_alone_claims_the_path() {
+        // What a speaker in standby actually observes: BlueZ reports the phone
+        // has started, but nothing acquires the transport until the source is
+        // activated, so `Active` never arrives on its own.
+        let mut registry = DeviceRegistry::default();
+        let transport_path = "/org/bluez/hci0/dev_AA/fd0";
+        registry.upsert_transport(transport_path);
+
+        assert!(registry.apply_transport_state(transport_path, TransportState::Pending));
+    }
+
+    #[test]
+    fn pending_becoming_active_is_the_same_stream_continuing() {
+        let mut registry = DeviceRegistry::default();
+        let transport_path = "/org/bluez/hci0/dev_AA/fd0";
+        registry.apply_transport_state(transport_path, TransportState::Pending);
+
+        assert!(!registry.apply_transport_state(transport_path, TransportState::Active));
     }
 
     #[test]
