@@ -18,6 +18,10 @@ use batahola_core::{
 use batahola_ipc::{SourceDescriptor, StreamFormatWire};
 use zbus::zvariant::OwnedValue;
 
+/// `org.bluez.Device1`. Kept here rather than in `handler` because
+/// [`affects_source_list`] is the one decision that needs to name it.
+pub const DEVICE_INTERFACE: &str = "org.bluez.Device1";
+
 /// The A2DP Source UUID. A *phone* advertising this is a Batahola source —
 /// this speaker is the sink, so we only care about devices offering to send
 /// us audio, not the (rarer) reverse.
@@ -409,6 +413,28 @@ impl DeviceRegistry {
     }
 }
 
+/// Whether a `PropertiesChanged` delta can have changed the advertised
+/// source list, and so warrants a full reconcile.
+///
+/// Reconciling pushes every descriptor to the daemon, which broadcasts
+/// `SourcesChanged` to every control surface. Doing that after *any* property
+/// delta means a volume change — which arrives here as a transport property,
+/// several times a second while a volume key is held — re-advertises the
+/// whole source list and wakes every client, for nothing.
+///
+/// Only `Device1` matters. Playability is `Connected` plus the A2DP Source
+/// UUID, the descriptor is built from the name and alias, and a transport
+/// appearing or disappearing arrives as an interface add/remove rather than a
+/// property change — so player and transport deltas can never move the list.
+#[must_use]
+pub fn affects_source_list(interface: &str, changed: &PropMap) -> bool {
+    if interface != DEVICE_INTERFACE {
+        return false;
+    }
+    const RELEVANT: &[&str] = &["Connected", "UUIDs", "Name", "Alias"];
+    changed.keys().any(|key| RELEVANT.contains(&key.as_str()))
+}
+
 /// Which device paths became playable, and which stopped being playable,
 /// between `previous` and the registry's current state.
 ///
@@ -671,6 +697,81 @@ mod tests {
         assert!(registry.device(device_path).is_none());
         assert!(registry.player_paths().is_empty());
         assert!(registry.transport_paths().is_empty());
+    }
+
+    // --- what warrants re-advertising the source list ---
+
+    fn delta(pairs: &[(&str, OwnedValue)]) -> PropMap {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.try_clone().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_transport_volume_change_does_not_touch_the_source_list() {
+        // The reason this function exists. A held volume key produces these
+        // several times a second; reconciling on each one re-advertises every
+        // source and broadcasts SourcesChanged to every client, for nothing.
+        assert!(!affects_source_list(
+            "org.bluez.MediaTransport1",
+            &delta(&[("Volume", value(64_u16))])
+        ));
+    }
+
+    #[test]
+    fn a_transport_state_change_does_not_touch_the_source_list() {
+        // It claims the audio path, which is a separate concern from what is
+        // advertised; playability already required the transport to exist.
+        assert!(!affects_source_list(
+            "org.bluez.MediaTransport1",
+            &delta(&[("State", value("active"))])
+        ));
+    }
+
+    #[test]
+    fn avrcp_status_does_not_touch_the_source_list() {
+        assert!(!affects_source_list(
+            "org.bluez.MediaPlayer1",
+            &delta(&[("Status", value("playing"))])
+        ));
+    }
+
+    #[test]
+    fn connecting_or_disconnecting_does_touch_the_source_list() {
+        assert!(affects_source_list(
+            DEVICE_INTERFACE,
+            &delta(&[("Connected", value(true))])
+        ));
+    }
+
+    #[test]
+    fn gaining_the_a2dp_uuid_touches_the_source_list() {
+        // UUIDs arrive after connection on some phones, and until they do the
+        // device is not playable.
+        assert!(affects_source_list(
+            DEVICE_INTERFACE,
+            &delta(&[("UUIDs", value(vec![A2DP_SOURCE_UUID.to_owned()]))])
+        ));
+    }
+
+    #[test]
+    fn a_renamed_device_touches_the_source_list() {
+        // The name is the source id and the alias is the display name, so
+        // either changing means the advertised descriptor is stale.
+        assert!(affects_source_list(
+            DEVICE_INTERFACE,
+            &delta(&[("Alias", value("New Name"))])
+        ));
+    }
+
+    #[test]
+    fn an_unrelated_device_property_does_not_touch_the_source_list() {
+        // RSSI and friends change constantly while scanning.
+        assert!(!affects_source_list(
+            DEVICE_INTERFACE,
+            &delta(&[("RSSI", value(-60_i16))])
+        ));
     }
 
     // --- transport state: the phone starting to stream ---

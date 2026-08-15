@@ -21,19 +21,18 @@ use batahola_ipc::SourceDescriptor;
 use batahola_plugin::SourceHandler;
 use futures_util::StreamExt;
 use tokio::sync::{Mutex, mpsc};
-use zbus::Connection;
+use zbus::{Connection, proxy::CacheProperties};
 
 use crate::{
     bluez::{MediaPlayer1Proxy, MediaTransport1Proxy},
     model::{
-        DeviceRegistry, DeviceState, PropMap, TransportState, diff_playable, status_from_avrcp,
-        track_from_bluez,
+        DEVICE_INTERFACE, DeviceRegistry, DeviceState, PropMap, TransportState,
+        affects_source_list, diff_playable, status_from_avrcp, track_from_bluez,
     },
     push::DaemonPush,
     settings::Settings,
 };
 
-const DEVICE_INTERFACE: &str = "org.bluez.Device1";
 const PLAYER_INTERFACE: &str = "org.bluez.MediaPlayer1";
 const TRANSPORT_INTERFACE: &str = "org.bluez.MediaTransport1";
 const BLUEZ_SERVICE: &str = "org.bluez";
@@ -61,6 +60,8 @@ pub struct BluetoothHandler {
     push: DaemonPush,
     settings: Settings,
     registry: Arc<Mutex<DeviceRegistry>>,
+    /// Transport proxies by object path; see [`Self::transport_proxy`].
+    transports: Arc<Mutex<HashMap<String, MediaTransport1Proxy<'static>>>>,
 }
 
 impl BluetoothHandler {
@@ -71,6 +72,7 @@ impl BluetoothHandler {
             push,
             settings,
             registry: Arc::new(Mutex::new(DeviceRegistry::default())),
+            transports: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -90,6 +92,7 @@ impl BluetoothHandler {
         MediaPlayer1Proxy::builder(&self.system_bus)
             .destination(BLUEZ_SERVICE)?
             .path(path.to_owned())?
+            .cache_properties(CacheProperties::No)
             .build()
             .await
     }
@@ -100,12 +103,29 @@ impl BluetoothHandler {
         registry.transport_for_device(device).map(str::to_owned)
     }
 
+    /// The transport proxy for `path`, built once and kept.
+    ///
+    /// Volume is written through this on every step of a held volume key.
+    /// Building a fresh proxy each time adds a `GetAll` and a match rule to
+    /// bluetoothd per step, and bluetoothd is the single-threaded process
+    /// also servicing the A2DP stream. Property caching is off for the same
+    /// reason and costs nothing: the watch task already subscribes to this
+    /// path's `PropertiesChanged`, so the cache would only duplicate it.
     async fn transport_proxy(&self, path: &str) -> zbus::Result<MediaTransport1Proxy<'static>> {
-        MediaTransport1Proxy::builder(&self.system_bus)
+        if let Some(proxy) = self.transports.lock().await.get(path) {
+            return Ok(proxy.clone());
+        }
+        let proxy = MediaTransport1Proxy::builder(&self.system_bus)
             .destination(BLUEZ_SERVICE)?
             .path(path.to_owned())?
+            .cache_properties(CacheProperties::No)
             .build()
+            .await?;
+        self.transports
+            .lock()
             .await
+            .insert(path.to_owned(), proxy.clone());
+        Ok(proxy)
     }
 
     /// Ask the daemon to give this source the audio path. The daemon owns the
@@ -160,7 +180,9 @@ impl BluetoothHandler {
         *previously_playable = registry.playable_paths();
     }
 
-    async fn handle_prop_change(&self, change: PropChange) {
+    /// Fold one delta in, returning whether the source list may have moved
+    /// and so a reconcile is due. See [`affects_source_list`].
+    async fn handle_prop_change(&self, change: PropChange) -> bool {
         match change.interface.as_str() {
             DEVICE_INTERFACE => {
                 self.registry
@@ -178,6 +200,7 @@ impl BluetoothHandler {
             }
             _ => {}
         }
+        affects_source_list(&change.interface, &change.changed)
     }
 
     /// Report AVRCP `Status`/`Track` changes for the player at `player_path`,
@@ -636,17 +659,28 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
                 // nested path — `remove_device` already accounts for that.
                 if is_device {
                     handler.registry.lock().await.remove_device(&path);
+                    // BlueZ recycles transport paths (fd0, fd1, ...), so a
+                    // proxy kept for a departed device must not be handed to
+                    // whatever takes that path next.
+                    let prefix = format!("{path}/");
+                    handler
+                        .transports
+                        .lock()
+                        .await
+                        .retain(|held, _| !held.starts_with(&prefix));
                 } else if is_player {
                     handler.registry.lock().await.remove_player(&path);
                 } else if is_transport {
                     handler.registry.lock().await.remove_transport(&path);
+                    handler.transports.lock().await.remove(&path);
                 }
                 handler.reconcile(&mut previously_playable).await;
             }
             change = rx.recv() => {
                 let Some(change) = change else { continue };
-                handler.handle_prop_change(change).await;
-                handler.reconcile(&mut previously_playable).await;
+                if handler.handle_prop_change(change).await {
+                    handler.reconcile(&mut previously_playable).await;
+                }
             }
         }
     }

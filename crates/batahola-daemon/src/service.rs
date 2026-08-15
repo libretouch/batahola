@@ -314,10 +314,17 @@ async fn announce_activation(app: &AppState, source_id: &str, cause: ActivationC
     }
 }
 
-/// `Control1.SourcesChanged` carries the full list; emitted unconditionally
-/// after anything that can change it, which is cheap and always correct.
-async fn emit_sources_changed(app: &AppState) {
+/// Emit `Control1.SourcesChanged` if the list actually differs from `before`.
+///
+/// It carries the full list and goes to every control surface, so a plugin
+/// that refreshes on a timer or after an unrelated device property — which is
+/// the normal shape of a discovery-driven plugin — would otherwise wake every
+/// client and re-serialise every descriptor for no change at all.
+async fn emit_sources_changed(app: &AppState, before: &[SourceDescriptor]) {
     let sources = app.daemon.list_sources().await;
+    if sources == before {
+        return;
+    }
     if let Err(err) = app.emitter.sources_changed(sources).await {
         tracing::debug!(%err, "failed to emit SourcesChanged");
     }
@@ -333,6 +340,7 @@ impl DaemonService {
         sources: Vec<SourceDescriptor>,
     ) -> zbus::fdo::Result<RegistrationReply> {
         let before = self.0.daemon.snapshot().await;
+        let sources_before = self.0.daemon.list_sources().await;
         let reply = self
             .0
             .daemon
@@ -340,22 +348,24 @@ impl DaemonService {
             .await
             .map_err(register_to_fdo)?;
         publish_changes(&self.0, before).await;
-        emit_sources_changed(&self.0).await;
+        emit_sources_changed(&self.0, &sources_before).await;
         Ok(reply)
     }
 
     async fn unregister(&self, plugin_id: &str) {
         let before = self.0.daemon.snapshot().await;
+        let sources_before = self.0.daemon.list_sources().await;
         self.0.daemon.unregister(plugin_id).await;
         publish_changes(&self.0, before).await;
-        emit_sources_changed(&self.0).await;
+        emit_sources_changed(&self.0, &sources_before).await;
     }
 
     async fn update_sources(&self, plugin_id: &str, sources: Vec<SourceDescriptor>) {
         let before = self.0.daemon.snapshot().await;
+        let sources_before = self.0.daemon.list_sources().await;
         self.0.daemon.update_sources(plugin_id, sources).await;
         publish_changes(&self.0, before).await;
-        emit_sources_changed(&self.0).await;
+        emit_sources_changed(&self.0, &sources_before).await;
     }
 
     async fn announce_node(&self, plugin_id: &str, source_id: &str, node_id: u32) {
@@ -649,9 +659,10 @@ async fn watch_liveness(connection: Connection, app: AppState) {
 
         tracing::info!(plugin = %plugin_id, "plugin bus name lost owner; unregistering");
         let before = app.daemon.snapshot().await;
+        let sources_before = app.daemon.list_sources().await;
         app.daemon.unregister(plugin_id.as_str()).await;
         publish_changes(&app, before).await;
-        emit_sources_changed(&app).await;
+        emit_sources_changed(&app, &sources_before).await;
     }
 }
 
