@@ -27,10 +27,11 @@
 //!    metadata is not implemented. [`crate::pipewire_backend::sink_properties`]
 //!    (frozen, tested) describes properties for a sink *created* by this
 //!    process; nothing here calls `create_object` with them, so on a system
-//!    with no session-managed ALSA sink already up, connecting will fail with
-//!    "no PipeWire sink found". Getting an ALSA sink node created via the
-//!    `adapter` factory correctly is real, untested work this pass did not
-//!    attempt — see the workstream report.
+//!    with no session-managed ALSA sink already up, connecting waits
+//!    [`SINK_WAIT`] for one to appear and then fails with "no PipeWire sink
+//!    found". Getting an ALSA sink node created via the `adapter` factory
+//!    correctly is real, untested work this pass did not attempt — see the
+//!    workstream report.
 //! 2. **Track the registry** — done. Every node's properties are logged at
 //!    `debug` on first sight (see [`on_global`]) and kept in
 //!    [`registry::NodeRegistry`].
@@ -59,7 +60,7 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use pipewire::{
@@ -90,6 +91,19 @@ use sink::is_target_sink;
 /// up. Generous enough for a graph edit, short enough that a wedged thread
 /// cannot wedge the daemon.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long [`connect`] waits for the session manager to publish an
+/// `Audio/Sink` before it gives up.
+///
+/// This process finds the sink, it does not create it, so on a cold boot --
+/// and after every PipeWire restart, since systemd brings this daemon back
+/// within seconds of one -- WirePlumber still has to probe ALSA and build the
+/// node. Measured on the target that takes around four seconds; the margin is
+/// for a busy boot.
+const SINK_WAIT: Duration = Duration::from_secs(30);
+
+/// How long to wait between roundtrips while waiting for the sink.
+const SINK_POLL: Duration = Duration::from_millis(250);
 
 /// A command sent from a [`PipewireBackend`] handle to its audio thread.
 enum Command {
@@ -149,7 +163,8 @@ impl std::fmt::Debug for PipewireBackend {
 
 impl PipewireBackend {
     /// Connect to PipeWire and resolve the sink, blocking until the audio
-    /// thread reports success or [`COMMAND_TIMEOUT`] elapses.
+    /// thread reports success or gives up waiting for the sink
+    /// ([`SINK_WAIT`]).
     pub fn new(config: &SinkConfig) -> Result<Self> {
         let node_registry = Arc::new(Mutex::new(NodeRegistry::new()));
         let (commands, cmd_rx) = pipewire::channel::channel::<Command>();
@@ -174,7 +189,10 @@ impl PipewireBackend {
             })
             .map_err(|err| Error::Audio(format!("failed to spawn the PipeWire thread: {err}")))?;
 
-        let rate = wait_for_reply(&ready_rx, COMMAND_TIMEOUT)?;
+        // The audio thread may legitimately spend up to `SINK_WAIT` waiting
+        // for the session manager, so this has to outlast that; a plain
+        // `COMMAND_TIMEOUT` here would defeat the wait entirely.
+        let rate = wait_for_reply(&ready_rx, SINK_WAIT + COMMAND_TIMEOUT)?;
         let rate = match rate {
             Ok(rate) => rate,
             Err(err) => {
@@ -794,18 +812,35 @@ fn connect(
         })
         .register();
 
-    do_roundtrip(&main_loop, &core);
-
-    let sink_id = state.borrow().sink_node_id;
-    let Some(sink_id) = sink_id else {
-        return Err(Error::Audio(format!(
-            "no PipeWire sink found{}",
-            if device.is_empty() {
-                String::new()
-            } else {
-                format!(" matching device `{device}`")
+    let deadline = Instant::now() + SINK_WAIT;
+    let mut waited = false;
+    let sink_id = loop {
+        do_roundtrip(&main_loop, &core);
+        if let Some(id) = state.borrow().sink_node_id {
+            if waited {
+                tracing::info!(node = id, "the sink appeared");
             }
-        )));
+            break id;
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Audio(format!(
+                "no PipeWire sink found{} after waiting {} seconds",
+                if device.is_empty() {
+                    String::new()
+                } else {
+                    format!(" matching device `{device}`")
+                },
+                SINK_WAIT.as_secs()
+            )));
+        }
+        if !waited {
+            waited = true;
+            tracing::info!(
+                seconds = SINK_WAIT.as_secs(),
+                "connected to PipeWire but no sink exists yet; waiting for the session manager"
+            );
+        }
+        thread::sleep(SINK_POLL);
     };
 
     let configured_rate = SampleRate::new(rate_hz)?;
