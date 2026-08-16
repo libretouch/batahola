@@ -814,15 +814,43 @@ fn connect(
 
     let deadline = Instant::now() + SINK_WAIT;
     let mut waited = false;
+    let mut candidate = None;
     let sink_id = loop {
         do_roundtrip(&main_loop, &core);
-        if let Some(id) = state.borrow().sink_node_id {
-            if waited {
-                tracing::info!(node = id, "the sink appeared");
+        let seen = state.borrow().sink_node_id;
+        // Take a sink only once the same node has survived a second
+        // roundtrip. While WirePlumber applies a card profile it publishes an
+        // `Audio/Sink` for the profile it is leaving -- on the target, the Pro
+        // Audio node, for about 300ms -- and with no configured `device` the
+        // first sink seen is the one taken. Latching that one is not fatal to
+        // linking, because a vanished sink is re-resolved, but `sink_rate` is
+        // read once here and fixed for the process lifetime, so the daemon
+        // would run at the transient node's rate forever.
+        match (seen, candidate) {
+            (Some(id), Some(previous)) if id == previous => {
+                if waited {
+                    tracing::info!(node = id, "the sink appeared");
+                }
+                break id;
             }
-            break id;
+            (Some(id), previous) => {
+                if let Some(previous) = previous {
+                    tracing::info!(
+                        was = previous,
+                        now = id,
+                        "the sink changed while the graph settled; waiting for it to hold"
+                    );
+                }
+                candidate = Some(id);
+            }
+            (None, _) => candidate = None,
         }
         if Instant::now() >= deadline {
+            // A candidate that never settled is still better than nothing.
+            if let Some(id) = candidate {
+                tracing::warn!(node = id, "the sink never settled; taking it anyway");
+                break id;
+            }
             return Err(Error::Audio(format!(
                 "no PipeWire sink found{} after waiting {} seconds",
                 if device.is_empty() {
@@ -833,7 +861,10 @@ fn connect(
                 SINK_WAIT.as_secs()
             )));
         }
-        if !waited {
+        // Only an empty graph is worth announcing. One extra poll to let a
+        // sink that is already there prove it is stable is the normal path,
+        // not something to report as waiting.
+        if !waited && candidate.is_none() {
             waited = true;
             tracing::info!(
                 seconds = SINK_WAIT.as_secs(),
