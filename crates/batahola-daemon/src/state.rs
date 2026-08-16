@@ -18,7 +18,9 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use async_trait::async_trait;
-use batahola_audio::{AudioBackend, CrossfadeConfig, CrossfadeCurve, NodeId, StreamHandle};
+use batahola_audio::{
+    AudioBackend, CrossfadeConfig, CrossfadeCurve, NodeId, StreamHandle, plan_resampling,
+};
 use batahola_core::{
     ActivationCause, MixMode, PlaybackStatus, PluginId, SourceId, StreamFormat, TrackMetadata,
     Volume, capability::PluginRole,
@@ -972,6 +974,28 @@ impl<L: PluginLink> DaemonState<L> {
             return;
         };
 
+        // Re-announcing an already attached node is routine, not an error:
+        // `announce_node_match` resolves a query *and* leaves it registered,
+        // so the following `poll_node_matches` hands the same node over a
+        // second time. Attaching again is not a no-op -- the backend destroys
+        // and recreates every link on the node -- and rebuilding the graph
+        // around a node the sink is already reading from makes PipeWire
+        // reconfigure and restart the ALSA devices under its own RT thread.
+        // Only a genuine change is worth that.
+        let planned = plan_resampling(&format, self.backend.lock().await.sink_rate());
+        let existing = { self.streams.lock().await.get(source).copied() };
+        match existing {
+            Some(handle) if handle.node == node && handle.mode == planned => {
+                tracing::debug!(%source, node = node.0, "node is already attached; nothing to do");
+                return;
+            }
+            // The old node has to be given up explicitly. Overwriting the
+            // `streams` entry would drop its handle and leave those links in
+            // the graph with nothing tracking them.
+            Some(_) => self.detach_now(source).await,
+            None => {}
+        }
+
         let handle = {
             let mut backend = self.backend.lock().await;
             match backend.attach(node, format) {
@@ -1285,6 +1309,10 @@ mod tests {
         /// Number of upcoming attach calls that should fail, modelling a
         /// PipeWire node whose ports have not reached the registry yet.
         attach_failures: Arc<StdMutex<usize>>,
+        /// Every node the daemon asked to attach, in order. The real backend
+        /// tears down and rebuilds a node's links on each call, so a repeat
+        /// here is a live graph reconfiguration, not a no-op.
+        attaches: Arc<StdMutex<Vec<NodeId>>>,
     }
 
     impl AudioBackend for SpyBackend {
@@ -1339,6 +1367,7 @@ mod tests {
                 return Err(Error::Audio("node ports are not ready".to_owned()));
             }
             drop(failures);
+            self.attaches.lock().unwrap().push(node);
             self.inner.attach(node, format)
         }
 
@@ -1393,6 +1422,8 @@ mod tests {
         /// The fake PipeWire graph, so a test can make a node appear.
         graph: FakeGraph,
         attach_failures: Arc<StdMutex<usize>>,
+        /// Nodes the backend was asked to attach, in order.
+        attaches: Arc<StdMutex<Vec<NodeId>>>,
     }
 
     impl Harness {
@@ -1449,12 +1480,14 @@ mod tests {
             let master_volume = Arc::new(StdMutex::new(Volume::default()));
             let graph = Arc::new(StdMutex::new(Vec::new()));
             let attach_failures = Arc::new(StdMutex::new(0));
+            let attaches = Arc::new(StdMutex::new(Vec::new()));
             let backend: Box<dyn AudioBackend> = Box::new(SpyBackend {
                 inner: NullBackend::new(&SinkConfig::default()).unwrap(),
                 master_volume: master_volume.clone(),
                 graph: graph.clone(),
                 pending: Arc::new(StdMutex::new(Vec::new())),
                 attach_failures: attach_failures.clone(),
+                attaches: attaches.clone(),
             });
             let link = Arc::new(FakeLink {
                 catalogue,
@@ -1467,7 +1500,33 @@ mod tests {
                 master_volume,
                 graph,
                 attach_failures,
+                attaches,
             }
+        }
+
+        /// Nodes the backend still holds a live link for.
+        async fn attached_nodes(&self) -> Vec<u32> {
+            let mut nodes: Vec<u32> = self
+                .state
+                .backend
+                .lock()
+                .await
+                .attached()
+                .iter()
+                .map(|handle| handle.node.0)
+                .collect();
+            nodes.sort_unstable();
+            nodes
+        }
+
+        /// Nodes the backend was asked to attach, in order.
+        fn attaches(&self) -> Vec<u32> {
+            self.attaches
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|node| node.0)
+                .collect()
         }
 
         /// The node currently recorded for `source`, if any.
@@ -1789,6 +1848,64 @@ mod tests {
         harness.state.poll_node_matches().await;
 
         assert_eq!(harness.node_of("bt0").await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_match_resolved_twice_attaches_its_node_only_once() {
+        // The ordering a connecting phone actually produces. The plugin
+        // announces before BlueZ has created the node, which leaves the query
+        // pending; the node appears; the plugin announces again and that
+        // resolves directly, while the pending copy is still queued for the
+        // next poll. Both paths then attach the same node.
+        //
+        // Attaching twice is not a no-op: the backend destroys and recreates
+        // every link on a node the sink is already reading from, and on the
+        // target that live reconfiguration is what walks PipeWire into
+        // restarting the ALSA devices under its own RT thread.
+        let harness = Harness::new();
+        let query: BTreeMap<String, String> = [(
+            "api.bluez5.address".to_owned(),
+            "AA:BB:CC:DD:EE:FF".to_owned(),
+        )]
+        .into_iter()
+        .collect();
+
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .announce_node_match("bluetooth", "bt0", query.clone())
+            .await;
+        harness.add_node(&[("api.bluez5.address", "AA:BB:CC:DD:EE:FF")], 7);
+        harness
+            .state
+            .announce_node_match("bluetooth", "bt0", query)
+            .await;
+        harness.state.poll_node_matches().await;
+
+        assert!(harness.is_attached("bt0").await);
+        assert_eq!(
+            harness.attaches(),
+            vec![7],
+            "the second resolution of the same node must not touch the graph"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_that_moves_to_another_node_releases_the_old_one() {
+        // A phone that reconnects gets a new BlueZ node. The new one has to be
+        // attached, and the old one detached rather than left linked with its
+        // handle dropped on the floor.
+        let harness = Harness::new();
+        harness.state.activate_source("bt0").await.unwrap();
+        harness.announce("bluetooth", "bt0", 7).await;
+        harness.announce("bluetooth", "bt0", 8).await;
+
+        assert_eq!(harness.attaches(), vec![7, 8]);
+        assert_eq!(
+            harness.attached_nodes().await,
+            vec![8],
+            "the node the source moved off must not stay linked to the sink"
+        );
     }
 
     #[tokio::test]
