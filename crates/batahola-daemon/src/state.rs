@@ -29,7 +29,7 @@ use batahola_ipc::{
     PROTOCOL_VERSION, SourceDescriptor,
     wire::{ProtocolVersion, RegistrationReply},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::{
     fade::{FadeDriver, FadeOutCompletion},
@@ -236,6 +236,10 @@ pub struct DaemonState<L: PluginLink> {
     registry: Mutex<Registry>,
     backend: Mutex<Box<dyn AudioBackend>>,
     fade: Mutex<FadeDriver>,
+    /// Woken whenever a ramp is started, so the fade task can sleep while
+    /// nothing is ramping instead of ticking (and taking the backend lock)
+    /// every [`crate::fade::TICK`] around the clock.
+    fade_wake: Notify,
     /// The stream currently attached for a source, if its node has been
     /// announced and linked. Absent while a source is active but its plugin
     /// has not yet announced a node.
@@ -272,6 +276,7 @@ impl<L: PluginLink> DaemonState<L> {
             registry: Mutex::new(registry),
             backend: Mutex::new(backend),
             fade: Mutex::new(FadeDriver::new()),
+            fade_wake: Notify::new(),
             streams: Mutex::new(BTreeMap::new()),
             node_matches: Mutex::new(BTreeMap::new()),
             published: Mutex::new(Published::default()),
@@ -852,14 +857,36 @@ impl<L: PluginLink> DaemonState<L> {
 
     /// Advance every in-flight ramp to `now`, applying gains and running the
     /// completion of anything that finished.
-    pub async fn tick_fades_at(&self, now: Instant) {
-        let completions = {
+    ///
+    /// Returns whether the driver is idle afterwards, so the fade task knows
+    /// it can go back to [`Self::wait_for_fades`].
+    pub async fn tick_fades_at(&self, now: Instant) -> bool {
+        let (completions, idle) = {
             let mut fade = self.fade.lock().await;
+            if fade.is_idle() {
+                return true;
+            }
             let mut backend = self.backend.lock().await;
-            fade.tick(now, &mut **backend)
+            let completions = fade.tick(now, &mut **backend);
+            (completions, fade.is_idle())
         };
         for completion in completions {
             self.run_completion(completion).await;
+        }
+        idle
+    }
+
+    /// Return once a ramp is in flight.
+    ///
+    /// `Notify` keeps a permit for a wake that arrives while nobody waits, so
+    /// a ramp started between the idle check and the wait is not missed.
+    pub async fn wait_for_fades(&self) {
+        loop {
+            let notified = self.fade_wake.notified();
+            if !self.fade.lock().await.is_idle() {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -950,7 +977,9 @@ impl<L: PluginLink> DaemonState<L> {
         let immediate = {
             let mut fade = self.fade.lock().await;
             let mut backend = self.backend.lock().await;
-            fade.fade_out(handle.node, config, now, completion, &mut **backend)
+            let immediate = fade.fade_out(handle.node, config, now, completion, &mut **backend);
+            self.fade_wake.notify_one();
+            immediate
         };
         if let Some(completion) = immediate {
             self.run_completion(completion).await;
@@ -1016,6 +1045,7 @@ impl<L: PluginLink> DaemonState<L> {
         let mut fade = self.fade.lock().await;
         let mut backend = self.backend.lock().await;
         fade.fade_in(node, config, now, &mut **backend);
+        self.fade_wake.notify_one();
     }
 
     /// Release a source's stream immediately, with no fade and no attempt to

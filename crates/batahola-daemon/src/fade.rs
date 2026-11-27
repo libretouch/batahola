@@ -67,10 +67,8 @@ impl FadeDriver {
 
     /// Whether anything is currently ramping.
     ///
-    /// Exercised by tests to confirm a finished or cancelled ramp does not
-    /// linger; production code has no need to poll it, so it is otherwise
-    /// unused in a normal build.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The fade task sleeps while this holds; tests also use it to confirm a
+    /// finished or cancelled ramp does not linger.
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.ramps.is_empty()

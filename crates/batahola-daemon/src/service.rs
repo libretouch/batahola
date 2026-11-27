@@ -666,13 +666,23 @@ async fn watch_liveness(connection: Connection, app: AppState) {
     }
 }
 
-/// Advance the crossfade driver on a fixed tick, independent of every other
-/// activity on the bus.
+/// Advance the crossfade driver on a fixed tick while ramps are in flight,
+/// independent of every other activity on the bus.
+///
+/// Between transitions the task sleeps until a ramp is started rather than
+/// ticking idly: on a single slow core 100 empty wakeups a second, each
+/// taking the backend lock, cost several percent of the CPU around the clock.
 async fn tick_fades(app: AppState) {
-    let mut interval = tokio::time::interval(fade::TICK);
     loop {
-        interval.tick().await;
-        app.daemon.tick_fades_at(Instant::now()).await;
+        app.daemon.wait_for_fades().await;
+        let mut interval = tokio::time::interval(fade::TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if app.daemon.tick_fades_at(Instant::now()).await {
+                break;
+            }
+        }
     }
 }
 
