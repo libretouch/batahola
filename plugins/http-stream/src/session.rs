@@ -2,10 +2,10 @@
 //! PipeWire node it owns, and whichever decode thread is currently feeding
 //! it.
 //!
-//! A session outlives `Control1.Stop` (see [`Self::stop_decode`] /
-//! [`Self::resume`]) but not a station switch or `deactivate` — the node's
+//! A session outlives `Control1.Stop` (see [`Session::stop_decode`] /
+//! [`Session::resume`]) but not a station switch or `deactivate` — the node's
 //! PipeWire stream is connected at a fixed sample rate and channel count
-//! once, at [`Self::start`], so a different station (which may be encoded
+//! once, at [`Session::start`], so a different station (which may be encoded
 //! differently) gets a fresh node rather than an attempt to renegotiate a
 //! connected stream.
 

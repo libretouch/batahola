@@ -280,7 +280,7 @@ mod tests {
         let mut gate = SignalGate::new(SignalGateConfig::default());
         let now = Instant::now();
         assert_eq!(gate.observe(0.0, now), None);
-        assert_eq!(gate.observe(0.0, now + Duration::from_secs(60)), None);
+        assert_eq!(gate.observe(0.0, now + Duration::from_mins(1)), None);
         assert!(!gate.is_open());
     }
 
@@ -381,7 +381,7 @@ mod tests {
         let (mut gate, t) = opened();
 
         assert_eq!(gate.observe(-55.0, t + Duration::from_secs(1)), None);
-        assert_eq!(gate.observe(-55.0, t + Duration::from_secs(120)), None);
+        assert_eq!(gate.observe(-55.0, t + Duration::from_mins(2)), None);
         assert!(gate.is_open(), "a single threshold here would chatter");
     }
 
@@ -391,7 +391,7 @@ mod tests {
         gate.reset();
         assert!(!gate.is_open());
         assert_eq!(
-            gate.observe(-90.0, t + Duration::from_secs(60)),
+            gate.observe(-90.0, t + Duration::from_mins(1)),
             None,
             "the daemon already took the path away"
         );
@@ -446,7 +446,7 @@ mod tests {
         ";
         let config: SignalGateConfig = toml::from_str(text).unwrap();
         assert!(config.enabled);
-        assert_eq!(config.release_after(), Duration::from_secs(60));
+        assert_eq!(config.release_after(), Duration::from_mins(1));
         assert!(config.is_valid());
     }
 }

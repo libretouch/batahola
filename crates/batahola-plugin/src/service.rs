@@ -215,7 +215,7 @@ pub(crate) async fn serve(
         let mut attempt = 0u32;
         let context = loop {
             tokio::select! {
-                _ = &mut shutdown => return Ok(()),
+                () = &mut shutdown => return Ok(()),
                 result = register(&config, &connection, &handler) => {
                     match result {
                         Ok(context) => break context,
@@ -237,7 +237,7 @@ pub(crate) async fn serve(
 
         // Wait for either shutdown or daemon disappearance.
         tokio::select! {
-            _ = &mut shutdown => {
+            () = &mut shutdown => {
                 tracing::info!(plugin = %config.id, "shutting down");
 
                 // Best-effort: the daemon also reaps plugins that vanish, so a failure
@@ -252,7 +252,7 @@ pub(crate) async fn serve(
 
                 return Ok(());
             }
-            _ = wait_for_daemon_exit(&connection) => {
+            () = wait_for_daemon_exit(&connection) => {
                 tracing::info!(plugin = %config.id, "daemon disappeared, will re-register");
             }
         }
@@ -264,14 +264,10 @@ async fn wait_for_daemon_exit(connection: &Connection) {
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
 
-        match DaemonProxy::new(connection).await {
-            Ok(_daemon) => {
-                // Daemon still exists; we'll check again later.
-            }
-            Err(_) => {
-                tracing::debug!("daemon disappeared or became unreachable");
-                return;
-            }
+        // While the daemon still exists, check again later.
+        if DaemonProxy::new(connection).await.is_err() {
+            tracing::debug!("daemon disappeared or became unreachable");
+            return;
         }
     }
 }

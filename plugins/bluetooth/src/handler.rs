@@ -544,6 +544,10 @@ pub async fn watch(handler: BluetoothHandler) {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one subscribe-then-dispatch loop; the arms read best side by side"
+)]
 async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
     let om = zbus::fdo::ObjectManagerProxy::builder(&handler.system_bus)
         .destination(BLUEZ_SERVICE)?

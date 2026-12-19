@@ -151,7 +151,7 @@ impl MockControl {
     }
 
     #[zbus(property)]
-    async fn source_id(&self) -> String {
+    fn source_id(&self) -> String {
         self.shared.settings.source_id.clone()
     }
 }

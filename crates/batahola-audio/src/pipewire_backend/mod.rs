@@ -24,7 +24,7 @@
 //!    this backend *finds* an existing `Audio/Sink` node rather than creating
 //!    one. When `config.device` is empty it takes the first `Audio/Sink` it
 //!    sees, because reading the session manager's `default.audio.sink`
-//!    metadata is not implemented. [`crate::pipewire_backend::sink_properties`]
+//!    metadata is not implemented. [`PipewireBackend::sink_properties`]
 //!    (frozen, tested) describes properties for a sink *created* by this
 //!    process; nothing here calls `create_object` with them, so on a system
 //!    with no session-managed ALSA sink already up, connecting waits
@@ -762,19 +762,27 @@ fn handle_command(
     }
 }
 
-fn connect(
-    device: &str,
-    rate_hz: u32,
-    force_rate: bool,
-    node_registry: &Arc<Mutex<NodeRegistry>>,
-) -> Result<(
+/// Everything [`connect`] hands back to the loop thread, in the order it is
+/// destructured there.
+type Connected = (
     MainLoopRc,
     CoreRc,
     Rc<RefCell<ThreadLocalState>>,
     SampleRate,
     RegistryRc,
     RegistryListener,
-)> {
+);
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear setup sequence; splitting it would only thread the same handles through helpers"
+)]
+fn connect(
+    device: &str,
+    rate_hz: u32,
+    force_rate: bool,
+    node_registry: &Arc<Mutex<NodeRegistry>>,
+) -> Result<Connected> {
     pipewire::init();
 
     let main_loop = MainLoopRc::new(None)

@@ -2,7 +2,7 @@
 //! whatever it decides back to the daemon.
 //!
 //! This is the untestable glue: everything with an actual decision in it —
-//! `SignalGate`'s state machine, and [`gate_action::action_for`]'s mapping —
+//! `SignalGate`'s state machine, and [`crate::gate_action::action_for`]'s mapping —
 //! lives elsewhere and is tested without a bus or PipeWire. This module only
 //! drives them from a channel loop and turns an event into a
 //! [`PluginContext`] call.

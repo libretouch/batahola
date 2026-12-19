@@ -163,14 +163,14 @@ mod tests {
     fn progress_is_clamped_and_zero_length_is_rejected() {
         let pos = TrackPosition {
             elapsed: Duration::from_secs(30),
-            duration: Some(Duration::from_secs(120)),
+            duration: Some(Duration::from_mins(2)),
         };
         assert_eq!(pos.fraction(), Some(0.25));
         assert_eq!(pos.remaining(), Some(Duration::from_secs(90)));
 
         let overrun = TrackPosition {
             elapsed: Duration::from_secs(200),
-            duration: Some(Duration::from_secs(120)),
+            duration: Some(Duration::from_mins(2)),
         };
         assert_eq!(overrun.fraction(), Some(1.0));
         assert_eq!(overrun.remaining(), Some(Duration::ZERO));

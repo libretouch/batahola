@@ -3,7 +3,7 @@
 //! Two jobs: keep a node id -> properties map (so the backend can log what a
 //! node advertised, and Bluetooth/aux can be told), and resolve or queue
 //! property-match queries against it (needed by
-//! [`super::PipewireBackend::resolve_node`]). Kept free of any PipeWire types
+//! [`crate::AudioBackend::resolve_node`]). Kept free of any PipeWire types
 //! so it can be exercised without a running server.
 
 use std::collections::BTreeMap;
@@ -51,7 +51,7 @@ impl NodeRegistry {
     fn match_pending(&mut self, id: u32, props: &PropertyMap) {
         let (matched, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|query| properties_match(&props, query));
+            .partition(|query| properties_match(props, query));
         self.pending = pending;
         self.newly_matched
             .extend(matched.into_iter().map(|query| (query, id)));

@@ -38,7 +38,7 @@ pub struct Settings {
 
     /// Target latency between the decode thread and the PipeWire callback
     /// pulling from it, in milliseconds. Sizes the bounded channel between
-    /// them — see [`crate::decode::channel_capacity`] — so a slow or jittery
+    /// them — see [`crate::ring::capacity`] — so a slow or jittery
     /// network connection has room to catch up before the callback runs dry.
     pub buffer_ms: u32,
 

@@ -1,6 +1,6 @@
 //! The `channelVolumes` POD sent to a node's `Props` param.
 //!
-//! Used both for [`super::PipewireBackend::set_node_gain`] (per-node, for
+//! Used both for [`crate::AudioBackend::set_node_gain`] (per-node, for
 //! crossfades) and `set_master_volume` (on the sink node). PipeWire silently
 //! drops a malformed POD rather than erroring, so a mistake here would look
 //! exactly like the daemon's crossfade logic doing nothing — worth getting

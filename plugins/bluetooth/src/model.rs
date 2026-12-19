@@ -428,10 +428,10 @@ impl DeviceRegistry {
 /// property change — so player and transport deltas can never move the list.
 #[must_use]
 pub fn affects_source_list(interface: &str, changed: &PropMap) -> bool {
+    const RELEVANT: &[&str] = &["Connected", "UUIDs", "Name", "Alias"];
     if interface != DEVICE_INTERFACE {
         return false;
     }
-    const RELEVANT: &[&str] = &["Connected", "UUIDs", "Name", "Alias"];
     changed.keys().any(|key| RELEVANT.contains(&key.as_str()))
 }
 
@@ -525,7 +525,7 @@ mod tests {
         track.insert("Duration".into(), value(60_000u32));
         assert_eq!(
             track_from_bluez(&track).duration,
-            Some(Duration::from_secs(60))
+            Some(Duration::from_mins(1))
         );
     }
 

@@ -109,7 +109,7 @@ mod tests {
         // Left to accumulate, phase reaches magnitudes where f32's spacing
         // exceeds the per-frame step and the tone drifts flat.
         let mut tone = Tone::new(440.0, 48_000, 1.0);
-        let mut buffer = [0.0; 4_800];
+        let mut buffer = vec![0.0; 4_800];
         for _ in 0..200 {
             tone.fill(&mut buffer, 2);
         }
