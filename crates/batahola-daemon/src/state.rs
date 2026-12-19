@@ -15,7 +15,11 @@
 //! through [`PluginLink`]. No lock is ever held across an `.await` on
 //! [`PluginLink`].
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
+};
 
 use async_trait::async_trait;
 use batahola_audio::{
@@ -240,6 +244,13 @@ pub struct DaemonState<L: PluginLink> {
     /// nothing is ramping instead of ticking (and taking the backend lock)
     /// every [`crate::fade::TICK`] around the clock.
     fade_wake: Notify,
+    /// Fade-out completions taken from the driver whose pause, deactivate and
+    /// detach have not finished yet. The driver is idle as soon as a ramp
+    /// ends, but the source is only released once its completion has run;
+    /// [`Self::settle`] waits for both.
+    completions_in_flight: AtomicUsize,
+    /// Woken when the driver goes idle or a completion finishes.
+    settled: Notify,
     /// The stream currently attached for a source, if its node has been
     /// announced and linked. Absent while a source is active but its plugin
     /// has not yet announced a node.
@@ -277,6 +288,8 @@ impl<L: PluginLink> DaemonState<L> {
             backend: Mutex::new(backend),
             fade: Mutex::new(FadeDriver::new()),
             fade_wake: Notify::new(),
+            completions_in_flight: AtomicUsize::new(0),
+            settled: Notify::new(),
             streams: Mutex::new(BTreeMap::new()),
             node_matches: Mutex::new(BTreeMap::new()),
             published: Mutex::new(Published::default()),
@@ -605,8 +618,10 @@ impl<L: PluginLink> DaemonState<L> {
 
     /// Release the audio path entirely, for device standby.
     ///
-    /// Fades everything out, deactivates it, and drops every link so the sink
-    /// can close and the codec can suspend. Distinct from `Stop`, which leaves
+    /// Fades everything out, pauses it once silent, deactivates it, and drops
+    /// every link so the sink can close and the codec can suspend. Returns
+    /// when the fades have *started*; [`Self::settle`] waits for them to
+    /// finish. Distinct from `Stop`, which leaves
     /// the source selected and linked — on a device whose amplifier powers
     /// down in standby, an open sink keeps the DAC clock running and defeats
     /// the point.
@@ -622,7 +637,7 @@ impl<L: PluginLink> DaemonState<L> {
 
         let now = Instant::now();
         for (source, _) in &stopping {
-            self.begin_stop(source, now).await;
+            self.begin_stop(source, now, true).await;
         }
 
         *self.resume_source.lock().await = previous;
@@ -868,12 +883,36 @@ impl<L: PluginLink> DaemonState<L> {
             }
             let mut backend = self.backend.lock().await;
             let completions = fade.tick(now, &mut **backend);
+            self.completions_in_flight
+                .fetch_add(completions.len(), Ordering::SeqCst);
             (completions, fade.is_idle())
         };
         for completion in completions {
             self.run_completion(completion).await;
         }
+        if idle {
+            self.settled.notify_waiters();
+        }
         idle
+    }
+
+    /// Return once no fade is in flight and every finished fade-out has been
+    /// carried out: the source paused (where asked), deactivated, unlinked.
+    ///
+    /// The fades themselves are advanced by the fade task, not here.
+    pub async fn settle(&self) {
+        loop {
+            let notified = self.settled.notified();
+            tokio::pin!(notified);
+            // Registered before the check, so a wake between the check and
+            // the wait is not lost.
+            notified.as_mut().enable();
+            let idle = self.fade.lock().await.is_idle();
+            if idle && self.completions_in_flight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Return once a ramp is in flight.
@@ -904,7 +943,7 @@ impl<L: PluginLink> DaemonState<L> {
 
         let now = Instant::now();
         for source in &grant.stop {
-            self.begin_stop(source, now).await;
+            self.begin_stop(source, now, false).await;
         }
 
         let plugin = {
@@ -949,7 +988,7 @@ impl<L: PluginLink> DaemonState<L> {
 
     /// Begin fading `source` out. A no-op if it was never attached — the
     /// plugin may not have announced a node before losing the path.
-    async fn begin_stop(&self, source: &SourceId, now: Instant) {
+    async fn begin_stop(&self, source: &SourceId, now: Instant, pause: bool) {
         let Some(handle) = ({ self.streams.lock().await.remove(source) }) else {
             return;
         };
@@ -972,12 +1011,18 @@ impl<L: PluginLink> DaemonState<L> {
             plugin,
             source: source.clone(),
             handle,
+            pause,
         };
 
         let immediate = {
             let mut fade = self.fade.lock().await;
             let mut backend = self.backend.lock().await;
             let immediate = fade.fade_out(handle.node, config, now, completion, &mut **backend);
+            if immediate.is_some() {
+                // Counted while the driver is still locked, so `settle` can
+                // never see an idle driver with this completion unaccounted.
+                self.completions_in_flight.fetch_add(1, Ordering::SeqCst);
+            }
             self.fade_wake.notify_one();
             immediate
         };
@@ -1064,16 +1109,29 @@ impl<L: PluginLink> DaemonState<L> {
     /// Tell the plugin to release the path, then unlink the node. Called once
     /// a fade-out finishes, with no lock held across the plugin call.
     async fn run_completion(&self, completion: FadeOutCompletion) {
+        if completion.pause {
+            let result = self
+                .link
+                .pause(&completion.plugin, &completion.source)
+                .await;
+            log_link_error(result, "pause", &completion.source);
+        }
+
         let result = self
             .link
             .deactivate(&completion.plugin, &completion.source)
             .await;
         log_link_error(result, "deactivate", &completion.source);
 
-        let mut backend = self.backend.lock().await;
-        if let Err(err) = backend.detach(completion.handle) {
-            tracing::warn!(%err, source = %completion.source, "failed to detach node");
+        {
+            let mut backend = self.backend.lock().await;
+            if let Err(err) = backend.detach(completion.handle) {
+                tracing::warn!(%err, source = %completion.source, "failed to detach node");
+            }
         }
+
+        self.completions_in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.settled.notify_waiters();
     }
 
     /// Refresh `published.active_source` from the registry, since routing
@@ -1164,6 +1222,7 @@ fn log_link_error(result: Result<(), LinkError>, op: &'static str, source: &Sour
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
 
     use batahola_audio::{NullBackend, ResamplerMode, SinkConfig};
     use batahola_core::{Error, SourceCapabilities};
@@ -1648,6 +1707,84 @@ mod tests {
             .filter(|e| matches!(e, Event::Activate(_, _, ActivationCause::UserSelected)))
             .collect();
         assert_eq!(activations.len(), 2, "once on select, once on resume");
+    }
+
+    fn pauses_and_releases(events: &[Event]) -> Vec<Event> {
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::Pause(..) | Event::Deactivate(..)))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn suspend_fades_out_then_pauses_then_releases() {
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.announce("cast", "cast0", 1).await;
+
+        harness.state.suspend().await;
+        assert!(
+            pauses_and_releases(&harness.link.events()).is_empty(),
+            "nothing is paused or released while the fade-out is still audible"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), harness.state.settle())
+                .await
+                .is_err(),
+            "settle must wait for the ramp"
+        );
+
+        harness
+            .state
+            .tick_fades_at(Instant::now() + Duration::from_mins(1))
+            .await;
+        harness.state.settle().await;
+
+        let (plugin, source) = (PluginId::new("cast"), SourceId::new("cast0"));
+        assert_eq!(
+            pauses_and_releases(&harness.link.events()),
+            vec![
+                Event::Pause(plugin.clone(), source.clone()),
+                Event::Deactivate(plugin, source),
+            ],
+            "paused once silent, and only then released"
+        );
+        assert!(!harness.is_attached("cast0").await);
+    }
+
+    #[tokio::test]
+    async fn a_displaced_source_is_released_without_a_pause() {
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.announce("cast", "cast0", 1).await;
+
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .tick_fades_at(Instant::now() + Duration::from_mins(1))
+            .await;
+        harness.state.settle().await;
+
+        let events = pauses_and_releases(&harness.link.events());
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, Event::Pause(..))),
+            "switching sources must not pause the one being replaced: {events:?}"
+        );
+        assert!(events.contains(&Event::Deactivate(
+            PluginId::new("cast"),
+            SourceId::new("cast0")
+        )));
+    }
+
+    #[tokio::test]
+    async fn settle_returns_at_once_when_nothing_is_fading() {
+        let harness = Harness::new();
+        tokio::time::timeout(Duration::from_millis(50), harness.state.settle())
+            .await
+            .expect("an idle daemon is already settled");
     }
 
     #[tokio::test]

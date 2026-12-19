@@ -145,6 +145,12 @@ pub trait Control {
     /// suspend — leaving the sink open keeps the DAC clock running and
     /// defeats the point.
     ///
+    /// Since protocol 1.4 the active source is paused once it has faded to
+    /// silence, before it is deactivated, and the call replies only when
+    /// that is done (bounded by a timeout): the amplifier can be powered
+    /// down on the reply without cutting off a fade still in progress. The
+    /// daemon does the same when it is stopped.
+    ///
     /// Since protocol 1.2.
     fn suspend(&self) -> zbus::Result<()>;
 

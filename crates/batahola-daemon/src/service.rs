@@ -483,10 +483,15 @@ impl ControlService {
     ///
     /// The device's power state belongs to whatever control daemon owns the
     /// amplifier and display; this is only the audio half of it.
+    ///
+    /// Replies once the active source has faded out and been paused and
+    /// released, so a caller can power the amplifier down on the reply
+    /// without cutting off audio that is still ramping down.
     async fn suspend(&self) {
         let before = self.0.daemon.snapshot().await;
         let was_suspended = self.0.daemon.suspended().await;
         self.0.daemon.suspend().await;
+        settle(&self.0, "suspend").await;
         publish_changes(&self.0, before).await;
         publish_suspended(&self.0, was_suspended).await;
     }
@@ -624,6 +629,22 @@ impl ControlService {
 /// Deriving the id from the name avoids needing a bus-name-to-plugin lookup
 /// in [`Registry`], which does not otherwise need to support one.
 const PLUGIN_BUS_NAME_PREFIX: &str = "org.batahola.Plugin.";
+
+/// Upper bound on waiting for fades to finish and their sources to be paused
+/// and released. Well above any sensible crossfade; it only matters when a
+/// plugin stops answering, and then the caller should not wait forever.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Wait for in-flight fades and their completions, bounded by
+/// [`SETTLE_TIMEOUT`].
+async fn settle(app: &AppState, why: &str) {
+    if tokio::time::timeout(SETTLE_TIMEOUT, app.daemon.settle())
+        .await
+        .is_err()
+    {
+        tracing::warn!(why, timeout = ?SETTLE_TIMEOUT, "fades did not settle in time");
+    }
+}
 
 fn plugin_id_from_bus_name(name: &str) -> Option<PluginId> {
     name.strip_prefix(PLUGIN_BUS_NAME_PREFIX).map(PluginId::new)
@@ -766,6 +787,16 @@ pub(crate) async fn serve(
 
     tracing::info!(bus = DAEMON_BUS_NAME, "daemon ready");
     shutdown_signal().await;
-    tracing::info!("shutting down");
+
+    // Fade whatever is playing into pause before exiting. The links are
+    // created to linger, so a daemon that just exited would leave the source
+    // playing on, unmanaged, until its plugin or PipeWire went away and cut
+    // it off. The fade task keeps running until this returns.
+    tracing::info!("shutting down; fading out");
+    let before = app.daemon.snapshot().await;
+    app.daemon.suspend().await;
+    settle(&app, "shutdown").await;
+    publish_changes(&app, before).await;
+    tracing::info!("audio released; exiting");
     Ok(())
 }
