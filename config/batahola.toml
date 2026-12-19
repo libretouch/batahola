@@ -36,6 +36,18 @@ quantum_frames = 1024
 # `false` when it is actually true, you pay needless resampling and latency.
 aux_shares_mclk = true
 
+# How volume becomes output gain: breakpoints [volume, dB], linear in dB
+# between them; volume 0 is always silence. Empty keeps the perceptual cube
+# law (what alsamixer shows). A speaker whose amplifier is far too loud on
+# that law -- most everyday levels landing within 30 dB of full scale -- lists
+# a steeper curve, e.g.:
+#   volume_curve_db = [[0.01, -87.0], [0.10, -66.4], [0.50, -31.25], [1.0, 0.0]]
+volume_curve_db = []
+
+# Fixed gain added to every volume, in dB (at most 0): headroom or calibration
+# of the whole output chain.
+volume_trim_db = 0.0
+
 
 [routing]
 # How the daemon decides who holds the audio path.
@@ -119,3 +131,21 @@ crossfade_ms = 50
 # thresholds) do not belong here at all: they live in
 # /etc/batahola/plugins.d/<plugin-id>.toml and are parsed by the plugin, not
 # by the daemon.
+
+
+[volume]
+# Volume when none was saved yet. The level the device is left at is kept in
+# the daemon's state directory and restored on the next start.
+default = 0.5
+
+# At start the saved volume is clamped into this range, so a device left at
+# full volume does not wake up at full volume.
+startup_min = 0.0
+startup_max = 1.0
+
+# Render the volume of a source that owns its volume (a phone with Bluetooth
+# absolute volume) here, through the curve above, as the one system volume --
+# instead of playing it at full level for the source to attenuate. Only right
+# when nothing else applies that volume: for Bluetooth, the session manager
+# must not apply AVRCP volume to the node itself.
+render_source_volume = false

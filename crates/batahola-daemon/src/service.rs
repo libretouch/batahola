@@ -23,6 +23,7 @@ use batahola_ipc::{
 use futures_util::StreamExt as _;
 use zbus::{Connection, connection, object_server::SignalEmitter};
 
+use crate::volume_store::VolumeStore;
 use crate::{
     config::DaemonConfig,
     fade,
@@ -763,12 +764,22 @@ pub(crate) async fn serve(
 ) -> anyhow::Result<()> {
     let connection = connect().await?;
     let link = BusPluginLink::new(connection.clone());
-    let daemon = Arc::new(DaemonState::new(
-        registry,
-        backend,
-        link,
-        config.routing.crossfade.curve,
-    ));
+    let store = VolumeStore::from_environment();
+    if store.is_none() {
+        tracing::info!("no state directory; the master volume is not kept across restarts");
+    }
+    let startup = config
+        .volume
+        .startup_volume(store.as_ref().and_then(VolumeStore::load))?;
+    tracing::info!(volume = startup.get(), "starting volume");
+    let mut daemon = DaemonState::new(registry, backend, link, config.routing.crossfade.curve)
+        .with_startup_volume(startup)
+        .with_source_volume_rendered(config.volume.render_source_volume);
+    if let Some(store) = store {
+        daemon = daemon.with_volume_store(store);
+    }
+    let daemon = Arc::new(daemon);
+    daemon.apply_master_volume().await;
     let emitter = SignalEmitter::new(&connection, DAEMON_OBJECT_PATH)?.into_owned();
     let app = AppState { daemon, emitter };
 

@@ -5,6 +5,7 @@ mod fade;
 mod registry;
 mod service;
 mod state;
+mod volume_store;
 
 use std::path::PathBuf;
 

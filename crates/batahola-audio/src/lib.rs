@@ -31,7 +31,7 @@ pub mod null;
 pub mod pipewire_backend;
 
 pub use backend::{AudioBackend, NodeId, StreamHandle};
-pub use config::SinkConfig;
+pub use config::{SinkConfig, VolumeLaw};
 pub use crossfade::{Crossfade, CrossfadeConfig, CrossfadeCurve};
 pub use resample::{ResamplerMode, plan_resampling};
 
