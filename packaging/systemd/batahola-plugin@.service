@@ -18,11 +18,23 @@ Documentation=https://github.com/libretouch/batahola
 # it. `BindsTo` rather than `Requires` so that a daemon crash takes its
 # plugins down too, instead of leaving them registered against nothing.
 BindsTo=batahola.service
-After=batahola.service
 
-# The daemon may take a moment to claim its bus name. Plugins retry
-# registration with backoff regardless, so ordering here is an optimisation
-# rather than a correctness requirement.
+# Ordered *before* the daemon, so that on shutdown, which runs in reverse,
+# plugins are stopped only after the daemon has finished: a stopping daemon
+# fades the active source into pause, and the plugin's node must still be
+# there while that happens. Stopped first, a plugin would cut its audio off
+# mid-sample instead. At startup this means a plugin may come up before the
+# daemon has claimed its bus name; it retries registration with backoff (0.5 s
+# first), so that costs at most a moment, not correctness.
+Before=batahola.service
+
+# Plugins create PipeWire nodes, and the daemon fades them out before the
+# plugins stop, so everything a plugin's audio goes through must outlive it on
+# shutdown: PipeWire; WirePlumber, which creates the nodes of Bluetooth and
+# ALSA capture sources; and bluetoothd, which carries the A2DP stream and the
+# AVRCP pause sent once the fade is done. Ordering only, so a plugin that
+# does not use one of them is not held up by it.
+After=pipewire.service wireplumber.service bluetooth.service
 Requires=dbus.service
 After=dbus.service
 

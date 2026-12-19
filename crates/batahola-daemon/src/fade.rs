@@ -22,13 +22,18 @@ use batahola_core::{PluginId, SourceId};
 /// How often the production driver advances in-flight ramps.
 pub const TICK: Duration = Duration::from_millis(10);
 
-/// What to do once a fade-out finishes: tell the plugin to release the path,
-/// then unlink the node from the graph.
+/// What to do once a fade-out finishes: optionally pause the source, then
+/// tell the plugin to release the path, then unlink the node from the graph.
 #[derive(Debug, Clone)]
 pub struct FadeOutCompletion {
     pub plugin: PluginId,
     pub source: SourceId,
     pub handle: StreamHandle,
+    /// Pause the source once it is silent, before deactivating it, so its
+    /// backend stops instead of playing on unheard: a phone is paused over
+    /// AVRCP, a stream stops downloading. Set for standby and shutdown; a
+    /// source displaced by another is deactivated without pausing.
+    pub pause: bool,
 }
 
 #[derive(Debug)]
@@ -198,6 +203,7 @@ mod tests {
                 node,
                 mode: batahola_audio::ResamplerMode::Bypass,
             },
+            pause: false,
         }
     }
 
