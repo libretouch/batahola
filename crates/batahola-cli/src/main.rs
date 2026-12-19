@@ -49,6 +49,22 @@ enum Command {
     },
 }
 
+/// `println!`, except that a closed output pipe (`batahola status | head -1`)
+/// ends the program quietly, as it would for any Unix tool, instead of
+/// panicking -- which, built with `panic = "abort"`, aborted with a core dump.
+/// Any other write error is returned like the rest.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(err) = writeln!(std::io::stdout(), $($arg)*) {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+            return Err(err.into());
+        }
+    }};
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -91,30 +107,30 @@ async fn status(control: &ControlProxy<'_>) -> anyhow::Result<()> {
         2 => "paused",
         3 => "buffering",
         other => {
-            println!("status:  unknown ({other})");
+            out!("status:  unknown ({other})");
             "unknown"
         }
     };
-    println!("status:  {status}");
+    out!("status:  {status}");
 
     let active = control.active_source().await?;
-    println!(
+    out!(
         "source:  {}",
         if active.is_empty() { "(none)" } else { &active }
     );
 
     let track = metadata::decode(&control.metadata().await?);
-    println!("track:   {}", track.display_label());
+    out!("track:   {}", track.display_label());
     if let Some(album) = &track.album {
-        println!("album:   {album}");
+        out!("album:   {album}");
     }
     if track.is_live() {
-        println!("length:  live");
+        out!("length:  live");
     } else if let Some(duration) = track.duration {
-        println!("length:  {}", format_duration(duration));
+        out!("length:  {}", format_duration(duration));
     }
 
-    println!(
+    out!(
         "volume:  {:.0}%{}",
         control.volume().await? * 100.0,
         if control.muted().await? {
@@ -130,28 +146,27 @@ async fn status(control: &ControlProxy<'_>) -> anyhow::Result<()> {
 async fn sources(control: &ControlProxy<'_>) -> anyhow::Result<()> {
     let sources = control.list_sources().await?;
     if sources.is_empty() {
-        println!("no sources registered");
+        out!("no sources registered");
         return Ok(());
     }
 
     let active = control.active_source().await?;
     for source in sources {
         let marker = if source.id == active { "*" } else { " " };
-        println!("{marker} {:<24} {}", source.id, source.display_name);
+        out!("{marker} {:<24} {}", source.id, source.display_name);
     }
     Ok(())
 }
 
 async fn volume(control: &ControlProxy<'_>, percent: Option<f64>) -> anyhow::Result<()> {
-    match percent {
-        Some(percent) => {
-            anyhow::ensure!(
-                (0.0..=100.0).contains(&percent),
-                "volume must be between 0 and 100"
-            );
-            control.set_volume(percent / 100.0).await?;
-        }
-        None => println!("{:.0}%", control.volume().await? * 100.0),
+    if let Some(percent) = percent {
+        anyhow::ensure!(
+            (0.0..=100.0).contains(&percent),
+            "volume must be between 0 and 100"
+        );
+        control.set_volume(percent / 100.0).await?;
+    } else {
+        out!("{:.0}%", control.volume().await? * 100.0);
     }
     Ok(())
 }

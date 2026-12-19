@@ -23,7 +23,7 @@ use pipewire::{
         pod::{Object, Pod, Value, serialize::PodSerializer},
         utils::{Direction, SpaTypes},
     },
-    stream::{StreamFlags, StreamRc},
+    stream::{StreamFlags, StreamRc, StreamState},
 };
 
 use crate::{decode::Format, ring::Samples};
@@ -129,8 +129,33 @@ fn run(
     let channels = format.channels;
     let samples = std::sync::Arc::clone(samples);
 
+    // `connect` is asynchronous: the global id does not exist until the
+    // server has answered, and reading it straight after `connect` yields
+    // SPA_ID_INVALID. Announced to the daemon, that left it retrying an
+    // attach against a node it could never find, and the station never
+    // played. The id is reported once the stream has left Connecting.
+    let ready_for_state = ready.clone();
+    let mut reported = false;
+
     let _listener = stream
         .add_local_listener::<()>()
+        .state_changed(move |stream, (), _old, new| {
+            if reported {
+                return;
+            }
+            match new {
+                StreamState::Paused | StreamState::Streaming => {
+                    reported = true;
+                    let _ = ready_for_state.send(Ok(stream.node_id()));
+                }
+                StreamState::Error(err) => {
+                    reported = true;
+                    tracing::warn!(%err, "http stream node failed");
+                    let _ = ready_for_state.send(Err(pipewire::Error::CreationFailed));
+                }
+                StreamState::Unconnected | StreamState::Connecting => {}
+            }
+        })
         .process(move |stream, ()| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
@@ -193,13 +218,6 @@ fn run(
         StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
         &mut params,
     )?;
-
-    let node_id = stream.node_id();
-    if ready.send(Ok(node_id)).is_err() {
-        // The caller gave up (e.g. the plugin is shutting down) before this
-        // was ready; nothing left to hand the id to.
-        return Ok(());
-    }
 
     let main_loop_for_quit = main_loop.clone();
     let _receiver = quit_rx.attach(main_loop.loop_(), move |Msg::Quit| {
