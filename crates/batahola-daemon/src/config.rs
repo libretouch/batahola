@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use anyhow::Context as _;
 use batahola_audio::{CrossfadeConfig, SinkConfig};
-use batahola_core::{MixMode, PluginId};
+use batahola_core::{MixMode, PluginId, Volume};
 use serde::{Deserialize, Serialize};
 
 /// Default config location on an appliance.
@@ -24,8 +24,62 @@ pub const DEFAULT_CONFIG_DIR: &str = "/etc/batahola/config.d";
 pub struct DaemonConfig {
     pub sink: SinkConfig,
     pub routing: RoutingConfig,
+    pub volume: VolumeConfig,
     /// Per-plugin overrides, keyed by plugin id.
     pub plugins: BTreeMap<String, PluginConfig>,
+}
+
+/// The system volume: where it starts, and who renders a source's own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VolumeConfig {
+    /// Volume when nothing was saved yet, `0.0..=1.0`.
+    pub default: f32,
+    /// At startup the saved volume is clamped into
+    /// `startup_min..=startup_max`, so a device left at full volume does not
+    /// come back at full volume, and one left near silence is audible.
+    pub startup_min: f32,
+    pub startup_max: f32,
+    /// Render the volume of a source that owns its volume (a phone with
+    /// absolute volume) at the speaker, through the sink's volume law,
+    /// instead of leaving the speaker at full level for the source to
+    /// attenuate itself.
+    ///
+    /// The source's volume then *is* the system volume: kept, restored on
+    /// the next source, and still sent back to the source so its slider
+    /// follows. Only correct when nothing else applies that volume -- for
+    /// Bluetooth, the session manager must not apply AVRCP volume to the node.
+    pub render_source_volume: bool,
+}
+
+impl Default for VolumeConfig {
+    fn default() -> Self {
+        Self {
+            default: 0.5,
+            startup_min: 0.0,
+            startup_max: 1.0,
+            render_source_volume: false,
+        }
+    }
+}
+
+impl VolumeConfig {
+    /// The volume to start at, given what was saved.
+    pub fn startup_volume(&self, saved: Option<Volume>) -> anyhow::Result<Volume> {
+        let in_range = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
+        anyhow::ensure!(
+            in_range(self.default) && in_range(self.startup_min) && in_range(self.startup_max),
+            "volume.default, startup_min and startup_max must lie in 0.0..=1.0"
+        );
+        anyhow::ensure!(
+            self.startup_min <= self.startup_max,
+            "volume.startup_min must not exceed startup_max"
+        );
+        let wanted = saved.map_or(self.default, Volume::get);
+        Ok(Volume::saturating(
+            wanted.clamp(self.startup_min, self.startup_max),
+        ))
+    }
 }
 
 impl DaemonConfig {
@@ -261,6 +315,31 @@ mod tests {
     use batahola_audio::CrossfadeCurve;
 
     use super::*;
+
+    #[test]
+    fn the_startup_volume_is_the_saved_one_clamped() {
+        let config = VolumeConfig {
+            default: 0.3,
+            startup_min: 0.1,
+            startup_max: 0.7,
+            render_source_volume: true,
+        };
+        let v = |x: f32| Volume::new(x).unwrap();
+        assert!((config.startup_volume(None).unwrap().get() - 0.3).abs() < 1e-6);
+        assert!((config.startup_volume(Some(v(0.5))).unwrap().get() - 0.5).abs() < 1e-6);
+        assert!((config.startup_volume(Some(v(0.95))).unwrap().get() - 0.7).abs() < 1e-6);
+        assert!((config.startup_volume(Some(v(0.02))).unwrap().get() - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_inconsistent_startup_range_is_rejected() {
+        let config = VolumeConfig {
+            startup_min: 0.8,
+            startup_max: 0.2,
+            ..VolumeConfig::default()
+        };
+        assert!(config.startup_volume(None).is_err());
+    }
 
     #[test]
     fn missing_config_file_yields_defaults() {

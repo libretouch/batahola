@@ -69,6 +69,51 @@ pub fn parse_output_route(bytes: &[u8]) -> Option<RouteTarget> {
     Some(RouteTarget { index, device })
 }
 
+/// The volume a `Route` param currently carries: the first entry of its
+/// props' `channelVolumes`, as linear amplitude.
+///
+/// Used to notice the session manager overwriting the level the daemon set,
+/// so it can be put back.
+#[must_use]
+pub fn parse_route_volume(bytes: &[u8]) -> Option<f32> {
+    let (_, value) = PodDeserializer::deserialize_any_from(bytes).ok()?;
+    let Value::Object(object) = value else {
+        return None;
+    };
+    let props = object
+        .properties
+        .iter()
+        .find(|p| p.key == spa_sys::SPA_PARAM_ROUTE_props)?;
+    let Value::Object(props) = &props.value else {
+        return None;
+    };
+    let volumes = props
+        .properties
+        .iter()
+        .find(|p| p.key == spa_sys::SPA_PROP_channelVolumes)?;
+    match &volumes.value {
+        Value::ValueArray(ValueArray::Float(values)) => values.first().copied(),
+        _ => None,
+    }
+}
+
+/// Whether a route reporting `current` has drifted from the `wanted` gain far
+/// enough to be put back.
+///
+/// The route's volume lands on a hardware control with steps of roughly a
+/// decibel, so the value read back after a write differs slightly from the
+/// one written. Only a deviation larger than that counts; otherwise every
+/// write would trigger another, forever.
+#[must_use]
+pub fn route_volume_drifted(wanted: f32, current: f32) -> bool {
+    const TOLERANCE_DB: f32 = 2.0;
+    const SILENT: f32 = 1e-5;
+    if wanted <= SILENT || current <= SILENT {
+        return (wanted <= SILENT) != (current <= SILENT);
+    }
+    (20.0 * (current / wanted).log10()).abs() > TOLERANCE_DB
+}
+
 /// Build the `Route` POD that sets `channelVolumes` on `target`.
 ///
 /// `save = true` asks the session manager to remember the level across
@@ -165,6 +210,31 @@ mod tests {
             })
             .expect("channelVolumes present");
         (RouteTarget { index, device }, volumes, save)
+    }
+
+    #[test]
+    fn the_volume_written_into_a_route_reads_back() {
+        let target = RouteTarget {
+            index: 3,
+            device: 1,
+        };
+        let bytes = route_volume_pod(target, 0.25, 2);
+        let read = parse_route_volume(&bytes).expect("volume present");
+        assert!((read - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_a_real_deviation_counts_as_drift() {
+        // Hardware step rounding: well within tolerance.
+        assert!(!route_volume_drifted(0.002, 0.00215));
+        assert!(!route_volume_drifted(0.5, 0.45));
+        // The session manager's own default replacing a low level.
+        assert!(route_volume_drifted(0.002, 0.064));
+        assert!(route_volume_drifted(0.002, 1.0));
+        // Silence is only matched by silence.
+        assert!(route_volume_drifted(0.0, 0.064));
+        assert!(route_volume_drifted(0.064, 0.0));
+        assert!(!route_volume_drifted(0.0, 0.0));
     }
 
     #[test]

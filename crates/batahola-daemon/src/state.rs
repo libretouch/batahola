@@ -35,6 +35,7 @@ use batahola_ipc::{
 };
 use tokio::sync::{Mutex, Notify};
 
+use crate::volume_store::VolumeStore;
 use crate::{
     fade::{FadeDriver, FadeOutCompletion},
     registry::{Denial, RegisteredPlugin, Registry, Routing},
@@ -269,6 +270,16 @@ pub struct DaemonState<L: PluginLink> {
     suspended: Mutex<bool>,
     /// What was active when suspended, so resume can restore it.
     resume_source: Mutex<Option<SourceId>>,
+    /// The speaker's own volume: what an ordinary source plays at. Kept
+    /// apart from `published.volume`, which follows a source that owns its
+    /// volume (a phone's slider) while that source is active, so switching
+    /// back to an ordinary source restores this level instead of inheriting
+    /// the phone's.
+    master: Mutex<Volume>,
+    /// Where `master` survives restarts; `None` keeps it in memory only.
+    volume_store: Option<VolumeStore>,
+    /// See `VolumeConfig::render_source_volume`.
+    render_source_volume: bool,
     link: L,
     /// Ramp shape for every transition. Configurable per plugin only in
     /// duration, never in curve — see `DaemonConfig::crossfade_for`.
@@ -295,9 +306,42 @@ impl<L: PluginLink> DaemonState<L> {
             published: Mutex::new(Published::default()),
             suspended: Mutex::new(false),
             resume_source: Mutex::new(None),
+            master: Mutex::new(Volume::default()),
+            volume_store: None,
+            render_source_volume: false,
             link,
             curve,
         }
+    }
+
+    /// Keep the master volume in `store` from now on. The level to start
+    /// at is set with [`Self::with_startup_volume`].
+    #[must_use]
+    pub fn with_volume_store(mut self, store: VolumeStore) -> Self {
+        self.volume_store = Some(store);
+        self
+    }
+
+    /// Start at `volume`, before anything is applied.
+    #[must_use]
+    pub fn with_startup_volume(mut self, volume: Volume) -> Self {
+        *self.master.get_mut() = volume;
+        self.published.get_mut().volume = volume;
+        self
+    }
+
+    /// See `VolumeConfig::render_source_volume`.
+    #[must_use]
+    pub fn with_source_volume_rendered(mut self, render: bool) -> Self {
+        self.render_source_volume = render;
+        self
+    }
+
+    /// Apply the master volume once at startup, before any source plays, so
+    /// the speaker never runs at whatever level the session manager brings.
+    pub async fn apply_master_volume(&self) {
+        let effective = self.published.lock().await.effective_volume();
+        self.set_backend_master(effective).await;
     }
 
     /// The sink rate quoted to a newly registering plugin.
@@ -541,6 +585,12 @@ impl<L: PluginLink> DaemonState<L> {
                 return false;
             }
             published.volume = volume;
+            drop(published);
+            if self.render_source_volume {
+                // The source's volume is the system volume: render and keep it.
+                self.remember_master(volume).await;
+                self.set_backend_master(volume).await;
+            }
             return true;
         }
         false
@@ -792,6 +842,9 @@ impl<L: PluginLink> DaemonState<L> {
         {
             self.published.lock().await.volume = volume;
         }
+        if self.render_source_volume || self.volume_owning_source().await.is_none() {
+            self.remember_master(volume).await;
+        }
         self.apply_volume().await;
     }
 
@@ -807,42 +860,63 @@ impl<L: PluginLink> DaemonState<L> {
         self.apply_volume().await;
     }
 
+    /// Send the published volume where it takes effect: to the active source
+    /// if it owns its volume, otherwise to the speaker.
+    ///
+    /// A source that owns its volume may still refuse it -- a phone without
+    /// absolute volume, a transport that went away. The change is then
+    /// applied at the speaker rather than dropped, so a volume key always
+    /// does something.
     async fn apply_volume(&self) {
-        let (effective, owner) = {
-            let published = self.published.lock().await;
-            (
-                published.effective_volume(),
-                published.active_source.clone(),
-            )
-        };
-        let owns_volume = if let Some(source) = &owner {
-            self.registry
-                .lock()
-                .await
-                .source(source)
-                .is_some_and(|entry| entry.capabilities().owns_volume())
+        let effective = self.published.lock().await.effective_volume();
+        if let Some((plugin, source)) = self.volume_owning_source().await {
+            if self.render_source_volume {
+                // Rendered here; the source is only told, so its slider
+                // follows. A source that cannot be told changes nothing.
+                self.set_backend_master(effective).await;
+                if let Err(err) = self.link.set_volume(&plugin, &source, effective).await {
+                    tracing::debug!(%err, %source, "source did not take the volume");
+                }
+                return;
+            }
+            if let Err(err) = self.link.set_volume(&plugin, &source, effective).await {
+                tracing::info!(
+                    %err,
+                    %source,
+                    "source refused the volume; applying it at the speaker"
+                );
+                self.set_backend_master(effective).await;
+            }
         } else {
-            false
-        };
+            self.set_backend_master(effective).await;
+        }
+    }
 
-        if owns_volume {
-            let source = owner.expect("checked above");
-            let plugin = {
-                self.registry
-                    .lock()
-                    .await
-                    .source(&source)
-                    .map(|e| e.plugin.clone())
-            };
-            if let Some(plugin) = plugin {
-                let result = self.link.set_volume(&plugin, &source, effective).await;
-                log_link_error(result, "set_volume", &source);
-            }
-        } else {
-            let mut backend = self.backend.lock().await;
-            if let Err(err) = backend.set_master_volume(effective) {
-                tracing::warn!(%err, "failed to set master volume");
-            }
+    /// The active source, if it owns its volume.
+    async fn volume_owning_source(&self) -> Option<(PluginId, SourceId)> {
+        let source = self.published.lock().await.active_source.clone()?;
+        let registry = self.registry.lock().await;
+        let entry = registry.source(&source)?;
+        entry
+            .capabilities()
+            .owns_volume()
+            .then(|| (entry.plugin.clone(), source))
+    }
+
+    /// Record the speaker's own volume, and keep it across restarts.
+    async fn remember_master(&self, volume: Volume) {
+        *self.master.lock().await = volume;
+        if let Some(store) = &self.volume_store
+            && let Err(err) = store.save(volume)
+        {
+            tracing::warn!(%err, "failed to save the master volume");
+        }
+    }
+
+    async fn set_backend_master(&self, volume: Volume) {
+        let mut backend = self.backend.lock().await;
+        if let Err(err) = backend.set_master_volume(volume) {
+            tracing::warn!(%err, "failed to set master volume");
         }
     }
 
@@ -1181,7 +1255,13 @@ impl<L: PluginLink> DaemonState<L> {
             return;
         };
 
-        if owns_volume {
+        if owns_volume && self.render_source_volume {
+            // The system volume stays as it is and is rendered here; the
+            // source is told, so its slider starts where the speaker is.
+            self.set_backend_master(effective).await;
+            let result = self.link.set_volume(&plugin, &source, effective).await;
+            log_link_error(result, "set_volume", &source);
+        } else if owns_volume {
             {
                 let mut backend = self.backend.lock().await;
                 if let Err(err) = backend.set_master_volume(Volume::FULL) {
@@ -1191,10 +1271,15 @@ impl<L: PluginLink> DaemonState<L> {
             let result = self.link.set_volume(&plugin, &source, effective).await;
             log_link_error(result, "set_volume", &source);
         } else {
-            let mut backend = self.backend.lock().await;
-            if let Err(err) = backend.set_master_volume(effective) {
-                tracing::warn!(%err, "failed to set master volume");
-            }
+            // Back to the speaker's own level, not the last value a phone
+            // reported while it held the path.
+            let master = *self.master.lock().await;
+            let effective = {
+                let mut published = self.published.lock().await;
+                published.volume = master;
+                published.effective_volume()
+            };
+            self.set_backend_master(effective).await;
         }
     }
 
@@ -1254,6 +1339,9 @@ mod tests {
         /// for a plugin that does not support browsing or could not reach its
         /// backend.
         catalogue: Option<Vec<TrackMetadata>>,
+        /// Make `set_volume` fail, standing in for a phone without absolute
+        /// volume or a transport that went away.
+        refuse_volume: std::sync::atomic::AtomicBool,
     }
 
     impl FakeLink {
@@ -1377,6 +1465,12 @@ mod tests {
                 source.clone(),
                 volume.get(),
             ));
+            if self
+                .refuse_volume
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(LinkError("source does not support set_volume".into()));
+            }
             Ok(())
         }
     }
@@ -2447,6 +2541,96 @@ mod tests {
 
         h.state.set_muted(false).await;
         assert!((h.state.volume().await - 0.8).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn a_volume_the_source_refuses_is_applied_at_the_speaker() {
+        let h = Harness::new();
+        h.state.activate_source("bt0").await.unwrap();
+        h.link
+            .refuse_volume
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        h.state.set_volume(0.3).await;
+
+        assert!(
+            ((*h.master_volume.lock().unwrap()).get() - 0.3).abs() < 1e-6,
+            "a refused change must still change what the speaker plays"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_source_gets_the_speaker_level_back_not_the_phones() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        h.state.set_volume(0.3).await;
+
+        // A phone takes over and reports its own slider.
+        h.state.activate_source("bt0").await.unwrap();
+        assert!(h.state.report_volume("bt0", 0.9).await);
+        assert_eq!(*h.master_volume.lock().unwrap(), Volume::FULL);
+
+        h.state.activate_source("cast0").await.unwrap();
+        assert!((h.state.volume().await - 0.3).abs() < 1e-6);
+        assert!(((*h.master_volume.lock().unwrap()).get() - 0.3).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn a_rendered_source_volume_is_the_system_volume() {
+        let Harness {
+            state,
+            link,
+            master_volume,
+            ..
+        } = Harness::new();
+        let state = state
+            .with_startup_volume(Volume::new(0.3).unwrap())
+            .with_source_volume_rendered(true);
+
+        // The phone takes over: the speaker stays at the system volume
+        // instead of going to full level, and the phone is told it.
+        state.activate_source("bt0").await.unwrap();
+        assert!(((*master_volume.lock().unwrap()).get() - 0.3).abs() < 1e-6);
+        assert!(link.events().contains(&Event::SetVolume(
+            PluginId::new("bluetooth"),
+            SourceId::new("bt0"),
+            0.3
+        )));
+
+        // The phone's slider moves: rendered here, and kept.
+        assert!(state.report_volume("bt0", 0.6).await);
+        assert!(((*master_volume.lock().unwrap()).get() - 0.6).abs() < 1e-6);
+
+        // A refused speaker-side change still changes the speaker.
+        link.refuse_volume
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        state.set_volume(0.2).await;
+        assert!(((*master_volume.lock().unwrap()).get() - 0.2).abs() < 1e-6);
+
+        // The next ordinary source inherits it: one shared volume.
+        state.activate_source("cast0").await.unwrap();
+        assert!((state.volume().await - 0.2).abs() < 1e-6);
+        assert!(((*master_volume.lock().unwrap()).get() - 0.2).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn the_master_volume_is_kept_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("batahola-master-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let Harness { state, .. } = Harness::new();
+        let state = state.with_volume_store(VolumeStore::in_dir(&dir));
+        state.activate_source("cast0").await.unwrap();
+        state.set_volume(0.3).await;
+
+        let store = VolumeStore::in_dir(&dir);
+        let saved = store.load().expect("the level was saved");
+        let Harness { state: fresh, .. } = Harness::new();
+        let fresh = fresh.with_volume_store(store).with_startup_volume(saved);
+        assert!((fresh.volume().await - 0.3).abs() < 1e-6);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // --- registration ------------------------------------------------------

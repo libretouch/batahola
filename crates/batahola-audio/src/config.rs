@@ -1,6 +1,6 @@
 //! Sink configuration.
 
-use batahola_core::{Result, SampleRate};
+use batahola_core::{Error, Result, SampleRate, Volume};
 use serde::{Deserialize, Serialize};
 
 /// Rate assumed when configuration says nothing.
@@ -38,6 +38,77 @@ pub struct SinkConfig {
     /// when it is true) or slow drift and periodic dropouts (`true` when it is
     /// false).
     pub aux_shares_mclk: bool,
+
+    /// How volume maps to output gain: breakpoints `[volume, dB]`, volume in
+    /// `0.0..=1.0`, gain linear in dB between them.
+    ///
+    /// Empty (the default) keeps the perceptual cube law, which matches
+    /// alsamixer. A device whose amplifier and speaker want a steeper law --
+    /// most of the range spent well below full scale, as a speaker's own
+    /// firmware typically does -- lists it here. Volume 0 is always silence;
+    /// below the first breakpoint the first breakpoint's gain applies, above
+    /// the last the last one's.
+    pub volume_curve_db: Vec<[f32; 2]>,
+
+    /// Fixed gain added to every volume, in dB (at most 0): headroom or
+    /// calibration of the whole output chain.
+    pub volume_trim_db: f32,
+}
+
+/// Quietest accepted gain anywhere in the volume curve or trim. Below this a
+/// volume is inaudible on any hardware; lower values are a mistake.
+pub const MIN_VOLUME_DB: f32 = -120.0;
+
+/// A validated volume law: how a [`Volume`] becomes output amplitude.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeLaw {
+    /// Breakpoints, ascending in volume and in gain. Empty: cube law.
+    points: Vec<(f32, f32)>,
+    trim: f32,
+}
+
+impl VolumeLaw {
+    /// The output amplitude for `volume`, trim included.
+    #[must_use]
+    pub fn amplitude(&self, volume: Volume) -> f32 {
+        let v = volume.get();
+        if v <= 0.0 {
+            return 0.0;
+        }
+        let gain = if self.points.is_empty() {
+            volume.amplitude()
+        } else {
+            db_to_amplitude(self.gain_db(v))
+        };
+        gain * self.trim
+    }
+
+    fn gain_db(&self, v: f32) -> f32 {
+        let (first_v, first_db) = self.points[0];
+        if v <= first_v {
+            return first_db;
+        }
+        for pair in self.points.windows(2) {
+            let ((v0, db0), (v1, db1)) = (pair[0], pair[1]);
+            if v <= v1 {
+                return db0 + (db1 - db0) * (v - v0) / (v1 - v0);
+            }
+        }
+        self.points[self.points.len() - 1].1
+    }
+}
+
+impl Default for VolumeLaw {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            trim: 1.0,
+        }
+    }
+}
+
+fn db_to_amplitude(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
 }
 
 impl Default for SinkConfig {
@@ -48,6 +119,8 @@ impl Default for SinkConfig {
             force_rate: true,
             quantum_frames: 1024,
             aux_shares_mclk: true,
+            volume_curve_db: Vec::new(),
+            volume_trim_db: 0.0,
         }
     }
 }
@@ -56,6 +129,40 @@ impl SinkConfig {
     /// Validate and extract the sink rate.
     pub fn sample_rate(&self) -> Result<SampleRate> {
         SampleRate::new(self.rate_hz)
+    }
+
+    /// Validate `volume_curve_db` and `volume_trim_db` into a [`VolumeLaw`].
+    ///
+    /// Breakpoints must ascend in volume within `0.0..=1.0` and never get
+    /// quieter as volume rises; gains and trim must lie between
+    /// [`MIN_VOLUME_DB`] and 0 dB.
+    pub fn volume_law(&self) -> Result<VolumeLaw> {
+        let reject = |why: &str| Err(Error::InvalidVolumeCurve(why.to_owned()));
+        let db_ok = |db: f32| db.is_finite() && (MIN_VOLUME_DB..=0.0).contains(&db);
+        if !db_ok(self.volume_trim_db) {
+            return reject("volume_trim_db must be between -120 and 0 dB");
+        }
+        let mut points = Vec::with_capacity(self.volume_curve_db.len());
+        for &[v, db] in &self.volume_curve_db {
+            if !(v.is_finite() && v > 0.0 && v <= 1.0) {
+                return reject("volume_curve_db volumes must lie in (0, 1]");
+            }
+            if !db_ok(db) {
+                return reject("volume_curve_db gains must be between -120 and 0 dB");
+            }
+            if let Some(&(last_v, last_db)) = points.last()
+                && (v <= last_v || db < last_db)
+            {
+                return reject(
+                    "volume_curve_db must ascend in volume and never get quieter as volume rises",
+                );
+            }
+            points.push((v, db));
+        }
+        Ok(VolumeLaw {
+            points,
+            trim: db_to_amplitude(self.volume_trim_db),
+        })
     }
 
     /// Nominal latency contributed by one sink buffer.
@@ -70,6 +177,76 @@ impl SinkConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn law(curve: &[[f32; 2]], trim: f32) -> VolumeLaw {
+        SinkConfig {
+            volume_curve_db: curve.to_vec(),
+            volume_trim_db: trim,
+            ..SinkConfig::default()
+        }
+        .volume_law()
+        .unwrap()
+    }
+
+    fn db(amplitude: f32) -> f32 {
+        20.0 * amplitude.log10()
+    }
+
+    fn vol(v: f32) -> Volume {
+        Volume::new(v).unwrap()
+    }
+
+    #[test]
+    fn the_default_law_is_the_cube_law() {
+        let law = SinkConfig::default().volume_law().unwrap();
+        assert!((law.amplitude(vol(0.5)) - 0.125).abs() < 1e-6);
+        assert!((law.amplitude(vol(1.0)) - 1.0).abs() < 1e-6);
+        assert!(law.amplitude(vol(0.0)).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_curve_interpolates_linearly_in_decibels() {
+        let law = law(&[[0.1, -66.0], [0.5, -31.0], [1.0, 0.0]], 0.0);
+        assert!((db(law.amplitude(vol(0.1))) + 66.0).abs() < 0.01);
+        assert!((db(law.amplitude(vol(0.3))) + 48.5).abs() < 0.01);
+        assert!((db(law.amplitude(vol(0.75))) + 15.5).abs() < 0.01);
+        assert!(db(law.amplitude(vol(1.0))).abs() < 0.01);
+        // Below the first breakpoint: its gain; zero is silence.
+        assert!((db(law.amplitude(vol(0.05))) + 66.0).abs() < 0.01);
+        assert!(law.amplitude(vol(0.0)).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn the_trim_offsets_every_volume() {
+        let law = law(&[[0.5, -30.0], [1.0, 0.0]], -10.0);
+        assert!((db(law.amplitude(vol(1.0))) + 10.0).abs() < 0.01);
+        assert!((db(law.amplitude(vol(0.5))) + 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_malformed_curve_or_trim_is_rejected() {
+        let bad: &[(&[[f32; 2]], f32)] = &[
+            (&[[0.5, -30.0], [0.4, -20.0]], 0.0), // volume descends
+            (&[[0.4, -20.0], [0.5, -30.0]], 0.0), // gets quieter
+            (&[[1.5, 0.0]], 0.0),                 // volume out of range
+            (&[[0.0, -60.0]], 0.0),               // volume zero
+            (&[[1.0, 3.0]], 0.0),                 // gain above unity
+            (&[[1.0, f32::NAN]], 0.0),
+            (&[], 1.0), // trim above unity
+            (&[], -130.0),
+        ];
+        for (curve, trim) in bad {
+            let config = SinkConfig {
+                volume_curve_db: curve.to_vec(),
+                volume_trim_db: *trim,
+                ..SinkConfig::default()
+            };
+            assert!(
+                config.volume_law().is_err(),
+                "{curve:?} trim {trim} should be rejected"
+            );
+        }
+    }
 
     #[test]
     fn default_matches_the_reference_board() {

@@ -13,6 +13,9 @@ pub enum Error {
     #[error("volume {0} is outside the range 0.0..=1.0")]
     InvalidVolume(f32),
 
+    #[error("invalid volume curve: {0}")]
+    InvalidVolumeCurve(String),
+
     #[error("plugin id `{0}` is not a valid D-Bus name element")]
     InvalidPluginId(PluginId),
 

@@ -79,7 +79,7 @@ use batahola_core::{Error, Result, SampleRate, StreamFormat, Volume};
 
 use crate::{
     backend::{AudioBackend, NodeId, StreamHandle},
-    config::SinkConfig,
+    config::{SinkConfig, VolumeLaw},
     resample::{explain, plan_resampling},
 };
 use ports::{PairingStrategy, PortInfo, pair_ports};
@@ -174,6 +174,7 @@ impl PipewireBackend {
         let device = config.device.clone();
         let rate_hz = config.rate_hz;
         let force_rate = config.force_rate;
+        let volume_law = config.volume_law()?;
 
         let thread = thread::Builder::new()
             .name("pipewire-backend".into())
@@ -182,6 +183,7 @@ impl PipewireBackend {
                     &device,
                     rate_hz,
                     force_rate,
+                    volume_law,
                     &thread_registry,
                     cmd_rx,
                     &ready_tx,
@@ -352,6 +354,14 @@ struct ThreadLocalState {
     /// `enum_params(Route)`. `None` until that reply arrives, which is why
     /// the node-Props path stays as a fallback.
     output_route: Option<RouteTarget>,
+    /// The master gain last asked for, ceiling included. Kept so it can be
+    /// put back when the route appears anew or the session manager
+    /// overwrites it -- without this, a restarted session manager or a
+    /// re-created route plays at whatever default it brings.
+    master_gain: Option<f32>,
+    /// `[sink] volume_curve_db` and `volume_trim_db`: how a volume becomes
+    /// output amplitude. The cube law until set at startup.
+    volume_law: VolumeLaw,
     device_proxies: BTreeMap<u32, Device>,
     /// Held only to keep the param callbacks alive; dropping a listener
     /// unsubscribes it.
@@ -441,23 +451,12 @@ fn on_global(
                         return;
                     }
                     let Some(pod) = pod else { return };
-                    let Some(target) = route::parse_output_route(pod.as_bytes()) else {
-                        return;
-                    };
-                    let mut state = route_state.borrow_mut();
-                    if state.sink_device_id == Some(device_id) && state.output_route != Some(target)
-                    {
-                        tracing::info!(
-                            device = device_id,
-                            route.index = target.index,
-                            route.device = target.device,
-                            "resolved the output route for master volume"
-                        );
-                        state.output_route = Some(target);
-                    }
+                    on_route_param(&route_state, device_id, pod.as_bytes());
                 })
                 .register();
             proxy.enum_params(0, Some(ParamType::Route), 0, u32::MAX);
+            // And every later change, so an overwrite is noticed.
+            proxy.subscribe_params(&[ParamType::Route]);
             let mut state = state.borrow_mut();
             state.device_proxies.insert(global.id, proxy);
             state.device_listeners.push(listener);
@@ -485,6 +484,51 @@ fn on_global(
             }
         }
         _ => {}
+    }
+}
+
+/// A `Route` param of a device, from the initial enumeration or a later
+/// change: learn the output route, and put the daemon's master level back
+/// when the route appeared anew or someone else overwrote it.
+fn on_route_param(route_state: &Rc<RefCell<ThreadLocalState>>, device_id: u32, bytes: &[u8]) {
+    let Some(target) = route::parse_output_route(bytes) else {
+        return;
+    };
+    let current = route::parse_route_volume(bytes);
+    let wanted = {
+        let mut state = route_state.borrow_mut();
+        if state.sink_device_id != Some(device_id) {
+            return;
+        }
+        let appeared = state.output_route != Some(target);
+        if appeared {
+            tracing::info!(
+                device = device_id,
+                route.index = target.index,
+                route.device = target.device,
+                "resolved the output route for master volume"
+            );
+            state.output_route = Some(target);
+        }
+        let drifted = state
+            .master_gain
+            .zip(current)
+            .is_some_and(|(wanted, current)| route::route_volume_drifted(wanted, current));
+        state.master_gain.filter(|_| appeared || drifted)
+    };
+    // Put the daemon's level back: on a route that appeared anew, and over a
+    // level someone else wrote, typically the session manager's default after
+    // a restart.
+    if let Some(gain) = wanted {
+        tracing::info!(
+            device = device_id,
+            gain,
+            reported = ?current,
+            "reasserting the master volume on the output route"
+        );
+        if let Err(err) = set_master_volume_on(route_state, gain) {
+            tracing::warn!(%err, "failed to reassert the master volume");
+        }
     }
 }
 
@@ -693,7 +737,8 @@ fn set_gain_on(
 /// manages that node may undo it.
 fn set_master_volume_on(state: &Rc<RefCell<ThreadLocalState>>, gain: f32) -> Result<()> {
     let (device_id, route, sink_id) = {
-        let state = state.borrow();
+        let mut state = state.borrow_mut();
+        state.master_gain = Some(gain);
         (state.sink_device_id, state.output_route, state.sink_node_id)
     };
 
@@ -744,10 +789,13 @@ fn handle_command(
             let _ = reply.send(Ok(()));
         }
         Command::SetMasterVolume { volume, reply } => {
-            // Perceptual -> amplitude, here and nowhere else. Everything past
-            // this line is linear, which is what channelVolumes means, and
-            // everything before it is the scale the user sees.
-            let _ = reply.send(set_master_volume_on(state, volume.amplitude()));
+            // Volume -> amplitude, here and nowhere else, through the
+            // configured law (the cube law unless the device sets a curve).
+            // Everything past this line is linear, which is what
+            // channelVolumes means, and everything before it is the scale
+            // the user sees.
+            let gain = state.borrow().volume_law.amplitude(volume);
+            let _ = reply.send(set_master_volume_on(state, gain));
         }
         Command::SetNodeGain { node, gain, reply } => {
             let channels = state
@@ -921,6 +969,7 @@ fn run(
     device: &str,
     rate_hz: u32,
     force_rate: bool,
+    volume_law: VolumeLaw,
     node_registry: &Arc<Mutex<NodeRegistry>>,
     cmd_rx: pipewire::channel::Receiver<Command>,
     ready: &mpsc::Sender<Result<SampleRate>>,
@@ -931,6 +980,7 @@ fn run(
             // and unregisters itself when dropped. Keep both in this scope for
             // as long as the main loop so late sources (notably A2DP) appear.
             let registry_keepalive = (registry, registry_listener);
+            state.borrow_mut().volume_law = volume_law;
             if ready.send(Ok(sink_rate)).is_err() {
                 // The caller gave up waiting; nothing left to serve.
                 return;
