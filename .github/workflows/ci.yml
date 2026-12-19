@@ -38,7 +38,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $SYSTEM_DEPS
       # Pinned rather than stable: every Rust release adds pedantic lints, and
       # a new lint should arrive as a deliberate bump, not as a red main.
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
