@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # The ref of dtolnay/rust-toolchain is the Rust version to install
+    # (the clippy pin), not a version of the action; it is bumped by hand.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
   - package-ecosystem: cargo
     directory: /
     schedule:
