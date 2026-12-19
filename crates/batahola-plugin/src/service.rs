@@ -145,11 +145,11 @@ async fn connect(config: &PluginConfig) -> Result<Connection, Error> {
         .or_else(|| std::env::var(DEFAULT_BUS_ADDRESS_ENV).ok());
 
     let builder = match address {
-        Some(address) => connection::Builder::address(address.as_str())?,
-        None => connection::Builder::session()?,
+        Some(address) => connection::Builder::address(address.as_str()),
+        None => connection::Builder::session(),
     };
 
-    Ok(builder.name(config.id.bus_name())?.build().await?)
+    Ok(builder.name(config.id.bus_name()).build().await?)
 }
 
 /// Register with the daemon, refusing an incompatible protocol version.

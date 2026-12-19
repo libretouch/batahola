@@ -2,7 +2,7 @@
 //!
 //! The D-Bus type system has no sum types with payloads and no optionals, so
 //! the richer types in [`batahola_core`] are flattened here rather than
-//! leaking `zvariant` derives into the core crate. Anything genuinely optional
+//! leaking zbus wire derives into the core crate. Anything genuinely optional
 //! travels in the `a{sv}` metadata map instead (see [`crate::metadata`]).
 
 use batahola_core::{
@@ -10,7 +10,7 @@ use batahola_core::{
     audio::{ChannelLayout, SampleFormat},
 };
 use serde::{Deserialize, Serialize};
-use zbus::zvariant::Type;
+use zbus::Type;
 
 /// Semantic version of the plugin protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]

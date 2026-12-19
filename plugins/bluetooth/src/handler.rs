@@ -90,8 +90,8 @@ impl BluetoothHandler {
 
     async fn player_proxy(&self, path: &str) -> zbus::Result<MediaPlayer1Proxy<'static>> {
         MediaPlayer1Proxy::builder(&self.system_bus)
-            .destination(BLUEZ_SERVICE)?
-            .path(path.to_owned())?
+            .destination(BLUEZ_SERVICE)
+            .path(path.to_owned())
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -116,8 +116,8 @@ impl BluetoothHandler {
             return Ok(proxy.clone());
         }
         let proxy = MediaTransport1Proxy::builder(&self.system_bus)
-            .destination(BLUEZ_SERVICE)?
-            .path(path.to_owned())?
+            .destination(BLUEZ_SERVICE)
+            .path(path.to_owned())
             .cache_properties(CacheProperties::No)
             .build()
             .await?;
@@ -460,11 +460,11 @@ struct PropChange {
     changed: PropMap,
 }
 
-fn to_owned_props(props: &HashMap<&str, zbus::zvariant::Value<'_>>) -> PropMap {
+fn to_owned_props(props: &HashMap<&str, zbus::Variant<'_>>) -> PropMap {
     props
         .iter()
         .filter_map(|(key, value)| {
-            let owned = zbus::zvariant::OwnedValue::try_from(value.try_clone().ok()?).ok()?;
+            let owned = zbus::OwnedVariant::try_from(value.try_clone().ok()?).ok()?;
             Some(((*key).to_owned(), owned))
         })
         .collect()
@@ -493,8 +493,8 @@ async fn run_property_watcher(
     tx: &mpsc::UnboundedSender<PropChange>,
 ) -> zbus::Result<()> {
     let proxy = zbus::fdo::PropertiesProxy::builder(connection)
-        .destination(BLUEZ_SERVICE)?
-        .path(path.to_owned())?
+        .destination(BLUEZ_SERVICE)
+        .path(path.to_owned())
         .build()
         .await?;
     let mut stream = proxy.receive_properties_changed().await?;
@@ -550,8 +550,8 @@ pub async fn watch(handler: BluetoothHandler) {
 )]
 async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
     let om = zbus::fdo::ObjectManagerProxy::builder(&handler.system_bus)
-        .destination(BLUEZ_SERVICE)?
-        .path("/")?
+        .destination(BLUEZ_SERVICE)
+        .path("/")
         .build()
         .await?;
 

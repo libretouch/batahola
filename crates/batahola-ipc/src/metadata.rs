@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use batahola_core::{SourceId, TrackId, TrackMetadata};
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 pub const KEY_TRACK_ID: &str = "mpris:trackid";
 pub const KEY_LENGTH: &str = "mpris:length";
@@ -32,23 +32,23 @@ pub const KEY_SOURCE_ID: &str = "batahola:sourceId";
 pub const KEY_CONTAINER_PATH: &str = "batahola:containerPath";
 
 /// A decoded metadata map.
-pub type MetadataMap = HashMap<String, OwnedValue>;
+pub type MetadataMap = HashMap<String, OwnedVariant>;
 
-fn put(map: &mut MetadataMap, key: &str, value: Value<'_>) {
-    if let Ok(owned) = OwnedValue::try_from(value) {
+fn put(map: &mut MetadataMap, key: &str, value: Variant<'_>) {
+    if let Ok(owned) = OwnedVariant::try_from(value) {
         map.insert(key.to_owned(), owned);
     }
 }
 
 fn put_str(map: &mut MetadataMap, key: &str, value: Option<&String>) {
     if let Some(text) = value.filter(|s| !s.is_empty()) {
-        put(map, key, Value::from(text.as_str()));
+        put(map, key, Variant::from(text.as_str()));
     }
 }
 
 fn put_u32(map: &mut MetadataMap, key: &str, value: Option<u32>) {
     if let Some(number) = value {
-        put(map, key, Value::from(number));
+        put(map, key, Variant::from(number));
     }
 }
 
@@ -69,15 +69,15 @@ pub fn encode(meta: &TrackMetadata) -> MetadataMap {
     put_u32(&mut map, KEY_YEAR, meta.year);
 
     if let Some(id) = &meta.id {
-        put(&mut map, KEY_TRACK_ID, Value::from(id.as_str()));
+        put(&mut map, KEY_TRACK_ID, Variant::from(id.as_str()));
     }
     if let Some(source) = &meta.source {
-        put(&mut map, KEY_SOURCE_ID, Value::from(source.as_str()));
+        put(&mut map, KEY_SOURCE_ID, Variant::from(source.as_str()));
     }
     if let Some(duration) = meta.duration {
         // MPRIS expresses length in microseconds.
         let micros = i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
-        put(&mut map, KEY_LENGTH, Value::from(micros));
+        put(&mut map, KEY_LENGTH, Variant::from(micros));
     }
 
     map
@@ -214,11 +214,11 @@ mod tests {
         // Title as an integer, and a key this build has never heard of.
         map.insert(
             KEY_TITLE.into(),
-            OwnedValue::try_from(Value::from(42u32)).unwrap(),
+            OwnedVariant::try_from(Variant::from(42u32)).unwrap(),
         );
         map.insert(
             "xesam:futureField".into(),
-            OwnedValue::try_from(Value::from(true)).unwrap(),
+            OwnedVariant::try_from(Variant::from(true)).unwrap(),
         );
 
         let decoded = decode(&map);
@@ -234,7 +234,7 @@ mod tests {
         let mut map = MetadataMap::new();
         map.insert(
             KEY_LENGTH.into(),
-            OwnedValue::try_from(Value::from(0i64)).unwrap(),
+            OwnedVariant::try_from(Variant::from(0i64)).unwrap(),
         );
         assert_eq!(decode(&map).duration, None);
     }

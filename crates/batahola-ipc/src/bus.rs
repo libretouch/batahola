@@ -41,7 +41,7 @@ use crate::names::DEFAULT_BUS_ADDRESS_ENV;
 /// either one alone is misleading, which is the bug this exists to fix.
 pub async fn connect(address: Option<&str>) -> zbus::Result<Connection> {
     if let Some(address) = address {
-        return connection::Builder::address(address)?.build().await;
+        return connection::Builder::address(address).build().await;
     }
 
     let session = match Connection::session().await {
