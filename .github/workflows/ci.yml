@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Runs the checks on the merge queue's candidate, so that what lands on
+  # main is what was tested, not each PR against an older main.
+  merge_group:
   workflow_dispatch:
 
 permissions:
