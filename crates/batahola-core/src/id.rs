@@ -101,9 +101,6 @@ mod tests {
 
     #[test]
     fn plugin_id_bus_name() {
-        assert_eq!(
-            PluginId::new("cast").bus_name(),
-            "org.batahola.Plugin.cast"
-        );
+        assert_eq!(PluginId::new("cast").bus_name(), "org.batahola.Plugin.cast");
     }
 }

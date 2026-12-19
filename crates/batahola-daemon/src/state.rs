@@ -2033,10 +2033,7 @@ mod tests {
                 Event::Play(PluginId::new("cast"), SourceId::new("cast0")),
             ]
         );
-        assert_eq!(
-            h.state.active_source().await,
-            Some(SourceId::new("cast0"))
-        );
+        assert_eq!(h.state.active_source().await, Some(SourceId::new("cast0")));
         assert_eq!(h.state.status().await, PlaybackStatus::Playing);
     }
 
@@ -2151,10 +2148,7 @@ mod tests {
 
         assert_eq!(
             h.link.events(),
-            vec![Event::Play(
-                PluginId::new("cast"),
-                SourceId::new("cast0")
-            )],
+            vec![Event::Play(PluginId::new("cast"), SourceId::new("cast0"))],
             "the graph is already correct; only a fresh play command is needed"
         );
     }
@@ -2425,11 +2419,7 @@ mod tests {
             vec![
                 Event::Pause(PluginId::new("cast"), SourceId::new("cast0")),
                 Event::Next(PluginId::new("cast"), SourceId::new("cast0")),
-                Event::Seek(
-                    PluginId::new("cast"),
-                    SourceId::new("cast0"),
-                    5_000_000
-                ),
+                Event::Seek(PluginId::new("cast"), SourceId::new("cast0"), 5_000_000),
             ]
         );
     }
@@ -2462,10 +2452,7 @@ mod tests {
         h.state.activate_source("cast0").await.unwrap();
         let before = h.state.status().await;
 
-        let changed = h
-            .state
-            .report_status("cast0", PlaybackStatus::Paused)
-            .await;
+        let changed = h.state.report_status("cast0", PlaybackStatus::Paused).await;
 
         assert!(!changed, "cast0 does not advertise REMOTE_DRIVEN");
         assert_eq!(h.state.status().await, before);
