@@ -7,6 +7,11 @@ Documentation=https://github.com/libretouch/batahola
 Requires=pipewire.service
 After=pipewire.service
 
+# The sink node the daemon links into is created by the session manager, so
+# on shutdown WirePlumber must outlive the daemon's final fade-out. Ordering
+# only: a setup without WirePlumber still starts.
+After=wireplumber.service
+
 # Plugins reach the daemon over D-Bus.
 Requires=dbus.service
 After=dbus.service network.target

@@ -28,8 +28,13 @@ BindsTo=batahola.service
 # first), so that costs at most a moment, not correctness.
 Before=batahola.service
 
-# Plugins create PipeWire nodes, so PipeWire must outlive them on shutdown.
-After=pipewire.service
+# Plugins create PipeWire nodes, and the daemon fades them out before the
+# plugins stop, so everything a plugin's audio goes through must outlive it on
+# shutdown: PipeWire; WirePlumber, which creates the nodes of Bluetooth and
+# ALSA capture sources; and bluetoothd, which carries the A2DP stream and the
+# AVRCP pause sent once the fade is done. Ordering only, so a plugin that
+# does not use one of them is not held up by it.
+After=pipewire.service wireplumber.service bluetooth.service
 Requires=dbus.service
 After=dbus.service
 
