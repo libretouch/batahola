@@ -45,11 +45,11 @@ impl DaemonPush {
         let address = bus_address.or_else(|| std::env::var(DEFAULT_BUS_ADDRESS_ENV).ok());
         let connection: Connection = match address {
             Some(address) => {
-                connection::Builder::address(address.as_str())?
+                connection::Builder::address(address.as_str())
                     .build()
                     .await?
             }
-            None => connection::Builder::session()?.build().await?,
+            None => connection::Builder::session().build().await?,
         };
         let daemon = DaemonProxy::new(&connection).await?;
         Ok(Self { plugin_id, daemon })

@@ -2,7 +2,7 @@
 //! types, with no D-Bus connection anywhere in sight.
 //!
 //! Everything here operates on plain Rust values — `String`, `bool`,
-//! `HashMap<String, OwnedValue>` — so it is exercised directly in tests
+//! `HashMap<String, OwnedVariant>` — so it is exercised directly in tests
 //! without a system bus, a session bus, or a phone. [`crate::bluez`] and
 //! [`crate::handler`] are the thin layer that feeds real BlueZ data through
 //! this module.
@@ -16,7 +16,7 @@ use batahola_core::{
     audio::{ChannelLayout, SampleFormat},
 };
 use batahola_ipc::{SourceDescriptor, StreamFormatWire};
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 /// `org.bluez.Device1`. Kept here rather than in `handler` because
 /// [`affects_source_list`] is the one decision that needs to name it.
@@ -29,7 +29,7 @@ pub const A2DP_SOURCE_UUID: &str = "0000110a-0000-1000-8000-00805f9b34fb";
 
 /// A BlueZ property map as delivered by `GetManagedObjects`, `InterfacesAdded`,
 /// or a `PropertiesChanged` delta.
-pub type PropMap = HashMap<String, OwnedValue>;
+pub type PropMap = HashMap<String, OwnedVariant>;
 
 fn get_string(map: &PropMap, key: &str) -> Option<String> {
     let value = map.get(key)?.try_clone().ok()?;
@@ -457,8 +457,8 @@ pub fn diff_playable(
 mod tests {
     use super::*;
 
-    fn value(v: impl Into<zbus::zvariant::Value<'static>>) -> OwnedValue {
-        OwnedValue::try_from(v.into()).unwrap()
+    fn value(v: impl Into<zbus::Variant<'static>>) -> OwnedVariant {
+        OwnedVariant::try_from(v.into()).unwrap()
     }
 
     fn device_props() -> PropMap {
@@ -701,7 +701,7 @@ mod tests {
 
     // --- what warrants re-advertising the source list ---
 
-    fn delta(pairs: &[(&str, OwnedValue)]) -> PropMap {
+    fn delta(pairs: &[(&str, OwnedVariant)]) -> PropMap {
         pairs
             .iter()
             .map(|(k, v)| ((*k).to_owned(), v.try_clone().unwrap()))

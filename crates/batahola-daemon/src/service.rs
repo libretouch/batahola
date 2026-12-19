@@ -711,10 +711,10 @@ async fn tick_node_matches(app: AppState) {
 async fn connect() -> anyhow::Result<Connection> {
     let address = std::env::var(DEFAULT_BUS_ADDRESS_ENV).ok();
     let builder = match address {
-        Some(address) => connection::Builder::address(address.as_str())?,
-        None => connection::Builder::session()?,
+        Some(address) => connection::Builder::address(address.as_str()),
+        None => connection::Builder::session(),
     };
-    Ok(builder.name(DAEMON_BUS_NAME)?.build().await?)
+    Ok(builder.name(DAEMON_BUS_NAME).build().await?)
 }
 
 async fn shutdown_signal() {

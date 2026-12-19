@@ -85,7 +85,7 @@ async fn connect(bus_address: Option<&str>) -> zbus::Result<ControlProxy<'static
 
     let connection = match address {
         Some(address) => {
-            zbus::connection::Builder::address(address.as_str())?
+            zbus::connection::Builder::address(address.as_str())
                 .build()
                 .await?
         }
