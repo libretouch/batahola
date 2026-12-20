@@ -42,6 +42,11 @@ enum Command {
     Volume {
         percent: Option<f64>,
     },
+    /// Get or set the bass cut: 0 (flat) down to -9.
+    Bass {
+        #[arg(allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-9..=0))]
+        level: Option<i32>,
+    },
     /// Mute, unmute, or toggle.
     Mute {
         #[arg(value_parser = ["on", "off", "toggle"], default_value = "toggle")]
@@ -87,6 +92,8 @@ async fn main() -> anyhow::Result<()> {
             control.seek((seconds * 1_000_000.0) as u64).await?;
         }
         Command::Volume { percent } => volume(&control, percent).await?,
+        Command::Bass { level: Some(level) } => control.set_bass(level).await?,
+        Command::Bass { level: None } => out!("{}", control.bass().await?),
         Command::Mute { state } => {
             let muted = match state.as_str() {
                 "on" => true,
@@ -130,6 +137,7 @@ async fn status(control: &ControlProxy<'_>) -> anyhow::Result<()> {
         out!("length:  {}", format_duration(duration));
     }
 
+    out!("bass:    {}", control.bass().await?);
     out!(
         "volume:  {:.0}%{}",
         control.volume().await? * 100.0,

@@ -35,6 +35,7 @@ use batahola_ipc::{
 };
 use tokio::sync::{Mutex, Notify};
 
+use crate::bass::{self, BassStore};
 use crate::volume_store::VolumeStore;
 use crate::{
     fade::{FadeDriver, FadeOutCompletion},
@@ -278,6 +279,11 @@ pub struct DaemonState<L: PluginLink> {
     master: Mutex<Volume>,
     /// Where `master` survives restarts; `None` keeps it in memory only.
     volume_store: Option<VolumeStore>,
+    /// The bass setting (see [`bass`]). Held across a whole change, so two
+    /// changes glide one after the other instead of interleaving.
+    bass: Mutex<i32>,
+    /// Where `bass` survives restarts; `None` keeps it in memory only.
+    bass_store: Option<BassStore>,
     /// See `VolumeConfig::render_source_volume`.
     render_source_volume: bool,
     link: L,
@@ -308,6 +314,8 @@ impl<L: PluginLink> DaemonState<L> {
             resume_source: Mutex::new(None),
             master: Mutex::new(Volume::default()),
             volume_store: None,
+            bass: Mutex::new(bass::BASS_MAX),
+            bass_store: None,
             render_source_volume: false,
             link,
             curve,
@@ -319,6 +327,16 @@ impl<L: PluginLink> DaemonState<L> {
     #[must_use]
     pub fn with_volume_store(mut self, store: VolumeStore) -> Self {
         self.volume_store = Some(store);
+        self
+    }
+
+    /// Keep the bass setting in `store`, starting from what it holds.
+    #[must_use]
+    pub fn with_bass_store(mut self, store: BassStore) -> Self {
+        if let Some(level) = store.load() {
+            *self.bass.get_mut() = level;
+        }
+        self.bass_store = Some(store);
         self
     }
 
@@ -342,6 +360,49 @@ impl<L: PluginLink> DaemonState<L> {
     pub async fn apply_master_volume(&self) {
         let effective = self.published.lock().await.effective_volume();
         self.set_backend_master(effective).await;
+    }
+
+    /// Apply the bass setting once at startup.
+    pub async fn apply_bass(&self) {
+        let level = *self.bass.lock().await;
+        self.set_backend_bass(bass::weight(level)).await;
+    }
+
+    #[must_use]
+    pub async fn bass(&self) -> i32 {
+        *self.bass.lock().await
+    }
+
+    /// Change the bass setting (clamped into range), gliding there in a few
+    /// short steps, and keep it.
+    pub async fn set_bass(&self, level: i32) {
+        let level = bass::clamp(level);
+        let mut current = self.bass.lock().await;
+        if *current == level {
+            return;
+        }
+        let from = bass::weight(*current);
+        *current = level;
+        if let Some(store) = &self.bass_store
+            && let Err(err) = store.save(level)
+        {
+            tracing::warn!(%err, "failed to save the bass setting");
+        }
+        let steps = bass::ramp(from, bass::weight(level));
+        let last = steps.len() - 1;
+        for (i, weight) in steps.into_iter().enumerate() {
+            self.set_backend_bass(weight).await;
+            if i < last {
+                tokio::time::sleep(bass::RAMP_STEP).await;
+            }
+        }
+    }
+
+    async fn set_backend_bass(&self, weight: f32) {
+        let mut backend = self.backend.lock().await;
+        if let Err(err) = backend.set_filter_controls(&bass::controls(weight)) {
+            tracing::warn!(%err, "failed to set the bass filter");
+        }
     }
 
     /// The sink rate quoted to a newly registering plugin.
@@ -1479,6 +1540,8 @@ mod tests {
     /// observable from outside the `Box<dyn AudioBackend>` the state holds.
     /// A fake PipeWire graph: node ids by the properties that name them.
     type FakeGraph = Arc<StdMutex<Vec<(BTreeMap<String, String>, u32)>>>;
+    /// Every set of filter controls sent, in order.
+    type FilterLog = Arc<StdMutex<Vec<Vec<(String, f32)>>>>;
 
     #[derive(Debug)]
     struct SpyBackend {
@@ -1496,6 +1559,8 @@ mod tests {
         /// tears down and rebuilds a node's links on each call, so a repeat
         /// here is a live graph reconfiguration, not a no-op.
         attaches: Arc<StdMutex<Vec<NodeId>>>,
+        /// Every set of filter controls the daemon sent, in order.
+        filter_controls: FilterLog,
     }
 
     impl AudioBackend for SpyBackend {
@@ -1567,6 +1632,11 @@ mod tests {
             self.inner.set_node_gain(node, gain)
         }
 
+        fn set_filter_controls(&mut self, controls: &[(String, f32)]) -> batahola_core::Result<()> {
+            self.filter_controls.lock().unwrap().push(controls.to_vec());
+            self.inner.set_filter_controls(controls)
+        }
+
         fn attached(&self) -> Vec<StreamHandle> {
             self.inner.attached()
         }
@@ -1607,6 +1677,8 @@ mod tests {
         attach_failures: Arc<StdMutex<usize>>,
         /// Nodes the backend was asked to attach, in order.
         attaches: Arc<StdMutex<Vec<NodeId>>>,
+        /// Filter controls the backend was sent, in order.
+        filter_controls: FilterLog,
     }
 
     impl Harness {
@@ -1664,6 +1736,7 @@ mod tests {
             let graph = Arc::new(StdMutex::new(Vec::new()));
             let attach_failures = Arc::new(StdMutex::new(0));
             let attaches = Arc::new(StdMutex::new(Vec::new()));
+            let filter_controls = Arc::new(StdMutex::new(Vec::new()));
             let backend: Box<dyn AudioBackend> = Box::new(SpyBackend {
                 inner: NullBackend::new(&SinkConfig::default()).unwrap(),
                 master_volume: master_volume.clone(),
@@ -1671,6 +1744,7 @@ mod tests {
                 pending: Arc::new(StdMutex::new(Vec::new())),
                 attach_failures: attach_failures.clone(),
                 attaches: attaches.clone(),
+                filter_controls: filter_controls.clone(),
             });
             let link = Arc::new(FakeLink {
                 catalogue,
@@ -1684,6 +1758,7 @@ mod tests {
                 graph,
                 attach_failures,
                 attaches,
+                filter_controls,
             }
         }
 
@@ -2886,5 +2961,24 @@ mod tests {
             "jazz".to_owned(),
             25
         )));
+    }
+
+    #[tokio::test]
+    async fn a_bass_change_glides_to_its_weight_and_is_clamped() {
+        let h = Harness::new();
+        assert_eq!(h.state.bass().await, 0);
+
+        h.state.set_bass(-20).await;
+        assert_eq!(h.state.bass().await, crate::bass::BASS_MIN);
+        let sent = h.filter_controls.lock().unwrap().clone();
+        assert_eq!(sent.len(), crate::bass::RAMP_STEPS as usize);
+        let last = &sent[sent.len() - 1];
+        assert_eq!(last[0].0, "bass:Gain 1");
+        assert!((last[0].1 - 0.05).abs() < 1e-6, "{last:?}");
+        assert!((last[1].1 - 0.95).abs() < 1e-6, "{last:?}");
+
+        // The same setting again changes nothing.
+        h.state.set_bass(-9).await;
+        assert_eq!(h.filter_controls.lock().unwrap().len(), sent.len());
     }
 }

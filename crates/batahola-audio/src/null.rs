@@ -20,6 +20,7 @@ pub struct NullBackend {
     attached: Vec<StreamHandle>,
     volume: Volume,
     gains: BTreeMap<u32, f32>,
+    filter_controls: BTreeMap<String, f32>,
 }
 
 impl NullBackend {
@@ -29,6 +30,7 @@ impl NullBackend {
             attached: Vec::new(),
             volume: Volume::default(),
             gains: BTreeMap::new(),
+            filter_controls: BTreeMap::new(),
         })
     }
 
@@ -42,6 +44,12 @@ impl NullBackend {
     #[must_use]
     pub fn node_gain(&self, node: NodeId) -> Option<f32> {
         self.gains.get(&node.0).copied()
+    }
+
+    /// The last value set for a filter control, for assertions in tests.
+    #[must_use]
+    pub fn filter_control(&self, name: &str) -> Option<f32> {
+        self.filter_controls.get(name).copied()
     }
 }
 
@@ -78,6 +86,13 @@ impl AudioBackend for NullBackend {
 
     fn set_node_gain(&mut self, node: NodeId, gain: f32) -> Result<()> {
         self.gains.insert(node.0, gain.clamp(0.0, 1.0));
+        Ok(())
+    }
+
+    fn set_filter_controls(&mut self, controls: &[(String, f32)]) -> Result<()> {
+        for (name, value) in controls {
+            self.filter_controls.insert(name.clone(), *value);
+        }
         Ok(())
     }
 

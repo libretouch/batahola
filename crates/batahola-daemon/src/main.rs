@@ -1,5 +1,6 @@
 //! The Batahola playback daemon.
 
+mod bass;
 mod config;
 mod fade;
 mod registry;

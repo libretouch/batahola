@@ -39,6 +39,30 @@ pub fn channel_volumes_pod(gain: f32, channels: usize) -> Vec<u8> {
         .into_inner()
 }
 
+/// Serialize named control values as the `params` property of a `Props`
+/// object: a struct of alternating name and value, the form a filter-chain
+/// node takes for its controls (`"bass:Gain 1"`, ...).
+#[must_use]
+pub fn params_pod(controls: &[(String, f32)]) -> Vec<u8> {
+    let fields = controls
+        .iter()
+        .flat_map(|(name, value)| [Value::String(name.clone()), Value::Float(*value)])
+        .collect();
+    let object = Object {
+        type_: spa_sys::SPA_TYPE_OBJECT_Props,
+        id: spa_sys::SPA_PARAM_Props,
+        properties: vec![Property::new(
+            spa_sys::SPA_PROP_params,
+            Value::Struct(fields),
+        )],
+    };
+
+    PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
+        .expect("serializing a well-formed Props object cannot fail")
+        .0
+        .into_inner()
+}
+
 #[cfg(test)]
 mod tests {
     use pipewire::spa::pod::deserialize::PodDeserializer;
@@ -62,6 +86,30 @@ mod tests {
             Value::ValueArray(ValueArray::Float(values)) => values.clone(),
             other => panic!("expected a float array, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn params_alternate_names_and_values() {
+        let bytes = params_pod(&[("bass:Gain 1".into(), 0.75), ("bass:Gain 2".into(), 0.25)]);
+        let (_, value) = PodDeserializer::deserialize_any_from(&bytes).expect("valid pod");
+        let Value::Object(object) = value else {
+            panic!("expected an object pod, got {value:?}");
+        };
+        assert_eq!(object.id, spa_sys::SPA_PARAM_Props);
+        let property = object
+            .properties
+            .iter()
+            .find(|p| p.key == spa_sys::SPA_PROP_params)
+            .expect("params property present");
+        assert_eq!(
+            property.value,
+            Value::Struct(vec![
+                Value::String("bass:Gain 1".into()),
+                Value::Float(0.75),
+                Value::String("bass:Gain 2".into()),
+                Value::Float(0.25),
+            ])
+        );
     }
 
     #[test]

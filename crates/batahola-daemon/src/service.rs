@@ -23,6 +23,7 @@ use batahola_ipc::{
 use futures_util::StreamExt as _;
 use zbus::{Connection, connection, object_server::SignalEmitter};
 
+use crate::bass::BassStore;
 use crate::volume_store::VolumeStore;
 use crate::{
     config::DaemonConfig,
@@ -568,6 +569,18 @@ impl ControlService {
         self.0.daemon.set_volume(volume).await;
     }
 
+    /// Bass cut in whole steps, `0` (flat) down to `-9`; out-of-range
+    /// values are clamped.
+    #[zbus(property)]
+    async fn bass(&self) -> i32 {
+        self.0.daemon.bass().await
+    }
+
+    #[zbus(property)]
+    async fn set_bass(&self, bass: i32) {
+        self.0.daemon.set_bass(bass).await;
+    }
+
     #[zbus(property)]
     async fn muted(&self) -> bool {
         self.0.daemon.muted().await
@@ -778,8 +791,12 @@ pub(crate) async fn serve(
     if let Some(store) = store {
         daemon = daemon.with_volume_store(store);
     }
+    if let Some(store) = BassStore::from_environment() {
+        daemon = daemon.with_bass_store(store);
+    }
     let daemon = Arc::new(daemon);
     daemon.apply_master_volume().await;
+    daemon.apply_bass().await;
     let emitter = SignalEmitter::new(&connection, DAEMON_OBJECT_PATH)?.into_owned();
     let app = AppState { daemon, emitter };
 

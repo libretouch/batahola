@@ -213,6 +213,13 @@ pub trait Control {
     #[zbus(property)]
     fn set_muted(&self, muted: bool) -> zbus::Result<()>;
 
+    /// Bass cut in whole steps, `0` (flat) down to `-9`; out-of-range values
+    /// are clamped.
+    #[zbus(property)]
+    fn bass(&self) -> zbus::Result<i32>;
+    #[zbus(property)]
+    fn set_bass(&self, bass: i32) -> zbus::Result<()>;
+
     /// Current transport status; see `batahola_core::PlaybackStatus`.
     #[zbus(property)]
     fn status(&self) -> zbus::Result<u8>;
