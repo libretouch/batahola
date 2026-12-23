@@ -25,6 +25,13 @@ pub trait MediaPlayer1 {
     fn position(&self) -> zbus::Result<u32>;
 }
 
+#[zbus::proxy(interface = "org.bluez.Device1", default_service = "org.bluez")]
+pub trait Device1 {
+    /// Returns once connected, or fails after BlueZ has given up.
+    fn connect(&self) -> zbus::Result<()>;
+    fn disconnect(&self) -> zbus::Result<()>;
+}
+
 /// The A2DP transport whose `Volume` property carries AVRCP absolute volume
 /// on BlueZ's human-facing 0..=127 scale.
 #[zbus::proxy(interface = "org.bluez.MediaTransport1", default_service = "org.bluez")]

@@ -15,3 +15,8 @@ node_match_key = "api.bluez5.address"
 # Claim the audio path as soon as a device connects. Set false when Bluetooth
 # should be selected explicitly from a control surface instead.
 auto_activate = true
+
+# Offer this many paired devices as sources while they are not connected, the
+# most recently used first. Selecting one makes the speaker connect to it.
+# 0 lists only what is connected.
+recent_devices = 3

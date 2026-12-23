@@ -16,7 +16,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use batahola_core::{ActivationCause, Error as CoreError, Result as CoreResult, SourceId, Volume};
+use batahola_core::{
+    ActivationCause, Error as CoreError, PlaybackStatus, Result as CoreResult, SourceId, Volume,
+};
 use batahola_ipc::SourceDescriptor;
 use batahola_plugin::{PluginContext, SourceHandler};
 use futures_util::StreamExt;
@@ -24,18 +26,27 @@ use tokio::sync::{Mutex, mpsc, watch as watch_channel};
 use zbus::{Connection, proxy::CacheProperties};
 
 use crate::{
-    bluez::{MediaPlayer1Proxy, MediaTransport1Proxy},
+    bluez::{Device1Proxy, MediaPlayer1Proxy, MediaTransport1Proxy},
     model::{
         DEVICE_INTERFACE, DeviceRegistry, DeviceState, PropMap, TransportState,
         affects_source_list, diff_playable, status_from_avrcp, track_from_bluez,
     },
     push::DaemonPush,
+    recent::Recent,
     settings::Settings,
 };
 
 const PLAYER_INTERFACE: &str = "org.bluez.MediaPlayer1";
 const TRANSPORT_INTERFACE: &str = "org.bluez.MediaTransport1";
 const BLUEZ_SERVICE: &str = "org.bluez";
+/// `ActivateSource` reports the source as playing when `activate` returns; what
+/// this plugin says about connecting has to come after that.
+const ACTIVATION_SETTLES: Duration = Duration::from_millis(300);
+/// BlueZ gives up after a few seconds on a device out of range, but takes
+/// longer if the device answers and then stalls.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long after connecting the phone's audio, and then its player, may take.
+const PROFILE_TIMEOUT: Duration = Duration::from_secs(8);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const ABSOLUTE_VOLUME_MAX: u16 = 127;
 
@@ -75,16 +86,20 @@ pub struct BluetoothHandler {
     /// Counts registrations. A daemon that restarted has forgotten the
     /// devices, so each one makes the watch task announce them again.
     registrations: Arc<watch_channel::Sender<u64>>,
+    /// The device this plugin is connecting to because its source was chosen.
+    connecting: Arc<Mutex<Option<String>>>,
 }
 
 impl BluetoothHandler {
     #[must_use]
     pub fn new(system_bus: Connection, push: DaemonPush, settings: Settings) -> Self {
+        let registry = DeviceRegistry::new(Recent::from_environment(), settings.recent_devices);
         Self {
             system_bus,
             push,
             settings,
-            registry: Arc::new(Mutex::new(DeviceRegistry::default())),
+            registry: Arc::new(Mutex::new(registry)),
+            connecting: Arc::new(Mutex::new(None)),
             transports: Arc::new(Mutex::new(HashMap::new())),
             registrations: Arc::new(watch_channel::Sender::new(0)),
         }
@@ -182,13 +197,36 @@ impl BluetoothHandler {
     }
 
     async fn announce(&self, previously_playable: &mut HashSet<String>, claim: Claim) {
-        let registry = self.registry.lock().await.clone();
+        let (registry, newly, gone) = {
+            let mut registry = self.registry.lock().await;
+            let (newly, gone) = diff_playable(previously_playable, &registry);
+            for path in &newly {
+                registry.touch(path);
+            }
+            (registry.clone(), newly, gone)
+        };
+        let requested = self
+            .connecting
+            .lock()
+            .await
+            .take_if(|path| newly.contains(path));
+        let wanted = match requested.as_deref().and_then(|path| registry.device(path)) {
+            Some(device) => self.push.is_active(&device.source_id()).await,
+            None => false,
+        };
 
+        // A device stays listed when it leaves, and the daemon takes the audio
+        // path only from a source that disappears: so it does, for a moment.
+        // The same for one that arrives because it was chosen: it holds the
+        // path since then, and only a fresh activation gives the phone the
+        // speaker's volume instead of the other way round.
+        if !gone.is_empty() || wanted {
+            self.release(&registry, requested.as_deref()).await;
+        }
         if let Err(err) = self.push.update_sources(&registry.sources()).await {
             tracing::warn!(%err, "update_sources failed");
         }
 
-        let (newly, gone) = diff_playable(previously_playable, &registry);
         for path in &gone {
             tracing::info!(%path, "bluetooth device no longer playable");
         }
@@ -213,16 +251,118 @@ impl BluetoothHandler {
                 tracing::warn!(%err, %source_id, "announce_node_match failed");
             }
 
-            let claims = match claim {
-                Claim::Connected => true,
-                Claim::Streaming => registry.is_streaming(path),
+            let claims = if requested.as_ref() == Some(path) {
+                // Something else may have been chosen while it connected.
+                wanted
+            } else {
+                self.settings.auto_activate
+                    && match claim {
+                        Claim::Connected => true,
+                        Claim::Streaming => registry.is_streaming(path),
+                    }
             };
-            if self.settings.auto_activate && claims {
+            if claims {
                 self.claim_path(&source_id).await;
             }
         }
 
         *previously_playable = registry.playable_paths();
+    }
+
+    /// Make the daemon take the audio path from every device that is not here,
+    /// and from `except`. The full list has to follow.
+    async fn release(&self, registry: &DeviceRegistry, except: Option<&str>) {
+        if let Err(err) = self
+            .push
+            .update_sources(&registry.sources_held(except))
+            .await
+        {
+            tracing::warn!(%err, "update_sources failed");
+        }
+    }
+
+    async fn is_available(&self, path: &str) -> bool {
+        self.registry.lock().await.is_available(path)
+    }
+
+    /// Connect to the device at `path` because `source` was chosen, and press
+    /// play on it once it is there.
+    ///
+    /// The watch task sees the device arrive and hands it the audio path; see
+    /// [`Self::announce`].
+    async fn connect(&self, source: SourceId, path: String) {
+        {
+            let mut connecting = self.connecting.lock().await;
+            if connecting.as_ref() == Some(&path) {
+                return;
+            }
+            *connecting = Some(path.clone());
+        }
+        tokio::time::sleep(ACTIVATION_SETTLES).await;
+        if let Err(err) = self
+            .push
+            .report_status(&source, PlaybackStatus::Buffering)
+            .await
+        {
+            tracing::debug!(%err, "report_status failed");
+        }
+
+        tracing::info!(%source, "connecting to a bluetooth device");
+        let connected = self.connect_device(&path).await;
+        if let Err(err) = &connected {
+            tracing::info!(%err, %source, "bluetooth device did not connect");
+        }
+        let arrived =
+            connected.is_ok() && wait_until(PROFILE_TIMEOUT, || self.is_available(&path)).await;
+        let active = self.push.is_active(&source).await;
+        if !arrived {
+            self.connecting.lock().await.take_if(|held| *held == path);
+            if active {
+                let registry = self.registry.lock().await.clone();
+                self.release(&registry, None).await;
+                if let Err(err) = self.push.update_sources(&registry.sources()).await {
+                    tracing::warn!(%err, "update_sources failed");
+                }
+            }
+            return;
+        }
+
+        // The hand-over above releases the path for a moment, so wait for it.
+        if !wait_until(Duration::from_secs(2), || self.push.is_active(&source)).await {
+            tracing::info!(%source, "no longer wanted; disconnecting again");
+            if let Ok(device) = self.device_proxy(&path).await {
+                let _ = device.disconnect().await;
+            }
+            return;
+        }
+        wait_until(PROFILE_TIMEOUT, || async {
+            self.player_path_for_source(&source).await.is_some()
+        })
+        .await;
+        if self.push.is_active(&source).await
+            && let Err(err) = self.play(&source).await
+        {
+            tracing::warn!(%err, %source, "AVRCP play failed");
+        }
+    }
+
+    async fn device_proxy(&self, path: &str) -> zbus::Result<Device1Proxy<'static>> {
+        Device1Proxy::builder(&self.system_bus)
+            .destination(BLUEZ_SERVICE)
+            .path(path.to_owned())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+    }
+
+    async fn connect_device(&self, path: &str) -> anyhow::Result<()> {
+        let device = self.device_proxy(path).await?;
+        if let Ok(result) = tokio::time::timeout(CONNECT_TIMEOUT, device.connect()).await {
+            return Ok(result?);
+        }
+        // Also ends an attempt that is still under way.
+        let _ = device.disconnect().await;
+        anyhow::bail!("timed out")
     }
 
     /// Fold one delta in, returning whether the source list may have moved
@@ -303,6 +443,7 @@ impl BluetoothHandler {
             .get("Volume")
             .and_then(|value| value.try_clone().ok())
             .and_then(|value| u16::try_from(value).ok())
+            && self.connecting.lock().await.is_none()
         {
             let volume =
                 f64::from(volume.min(ABSOLUTE_VOLUME_MAX)) / f64::from(ABSOLUTE_VOLUME_MAX);
@@ -366,6 +507,19 @@ impl SourceHandler for BluetoothHandler {
             .device_for_source(source)
             .await
             .ok_or_else(|| CoreError::UnknownSource(source.clone()))?;
+
+        let absent = {
+            let registry = self.registry.lock().await;
+            registry
+                .device_path_for_source(source)
+                .filter(|path| !registry.is_available(path))
+                .map(str::to_owned)
+        };
+        if let Some(path) = absent {
+            let (handler, source) = (self.clone(), source.clone());
+            tokio::spawn(async move { handler.connect(source, path).await });
+            return Ok(());
+        }
 
         if cause.should_request_playback() {
             if let Some(path) = self.player_path_for_source(source).await {
@@ -501,6 +655,19 @@ impl SourceHandler for BluetoothHandler {
     }
 }
 
+/// Ask repeatedly until `condition` holds; `false` if it does not in time.
+async fn wait_until<F: Future<Output = bool>>(
+    limit: Duration,
+    mut condition: impl FnMut() -> F,
+) -> bool {
+    let poll = async {
+        while !condition().await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(limit, poll).await.is_ok()
+}
+
 /// One `PropertiesChanged` delta, forwarded from a per-object watcher task to
 /// the central watch loop that owns the registry.
 struct PropChange {
@@ -593,7 +760,7 @@ pub async fn watch(handler: BluetoothHandler) {
             Err(err) => tracing::warn!(%err, "cannot follow bluetoothd; trying again"),
         }
         // Whatever was connected went with it.
-        *handler.registry.lock().await = DeviceRegistry::default();
+        handler.registry.lock().await.clear();
         handler.transports.lock().await.clear();
         if let Err(err) = handler.push.update_sources(&[]).await {
             tracing::debug!(%err, "update_sources failed");

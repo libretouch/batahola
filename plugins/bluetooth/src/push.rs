@@ -10,8 +10,11 @@
 //! [`SourceHandler::started`]: batahola_plugin::SourceHandler::started
 
 use batahola_core::{PlaybackStatus, PluginId, SourceId, TrackMetadata};
-use batahola_ipc::{DEFAULT_BUS_ADDRESS_ENV, SourceDescriptor, proxy::DaemonProxy};
-use zbus::{Connection, connection};
+use batahola_ipc::{
+    DEFAULT_BUS_ADDRESS_ENV, SourceDescriptor,
+    proxy::{ControlProxy, DaemonProxy},
+};
+use zbus::{Connection, connection, proxy::CacheProperties};
 
 /// The watch loop makes these calls one after the other; an answer that never
 /// comes must not stop it for good.
@@ -23,6 +26,7 @@ const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub struct DaemonPush {
     plugin_id: PluginId,
     daemon: DaemonProxy<'static>,
+    control: ControlProxy<'static>,
 }
 
 impl DaemonPush {
@@ -46,7 +50,23 @@ impl DaemonPush {
             }
         };
         let daemon = DaemonProxy::new(&connection).await?;
-        Ok(Self { plugin_id, daemon })
+        let control = ControlProxy::builder(&connection)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?;
+        Ok(Self {
+            plugin_id,
+            daemon,
+            control,
+        })
+    }
+
+    /// Whether `source` holds the audio path.
+    pub async fn is_active(&self, source: &SourceId) -> bool {
+        self.control
+            .active_source()
+            .await
+            .is_ok_and(|active| active == source.as_str())
     }
 
     pub async fn update_sources(&self, sources: &[SourceDescriptor]) -> zbus::Result<()> {

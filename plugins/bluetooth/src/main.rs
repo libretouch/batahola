@@ -10,6 +10,7 @@ mod bluez;
 mod handler;
 mod model;
 mod push;
+mod recent;
 mod settings;
 
 use batahola_core::capability::PluginRole;
