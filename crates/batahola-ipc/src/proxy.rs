@@ -202,6 +202,33 @@ pub trait Control {
     /// Since protocol 1.2.
     fn search(&self, source_id: &str, query: &str, limit: u32) -> zbus::Result<Vec<MetadataMap>>;
 
+    /// Add an item to a container that `Browse` marked `batahola:writable`,
+    /// and return its id.
+    ///
+    /// `item` uses the vocabulary `Browse` returns. An `mpris:trackid` of the
+    /// same source copies that item, which is how a station found in a
+    /// directory is saved; without one, `xesam:title` and `xesam:url`
+    /// describe a new one.
+    ///
+    /// Since protocol 1.5.
+    fn add_item(&self, source_id: &str, path: &str, item: MetadataMap) -> zbus::Result<String>;
+
+    /// Change the given fields of an item; absent ones stay as they are.
+    ///
+    /// Since protocol 1.5.
+    fn update_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+        changes: MetadataMap,
+    ) -> zbus::Result<()>;
+
+    /// Remove an item from a container.
+    ///
+    /// Since protocol 1.5.
+    fn remove_item(&self, source_id: &str, path: &str, item_id: &str) -> zbus::Result<()>;
+
     /// Linear volume in `0.0..=1.0`.
     #[zbus(property)]
     fn volume(&self) -> zbus::Result<f64>;
@@ -295,6 +322,33 @@ pub trait Source {
     fn browse(&self, source_id: &str, path: &str) -> zbus::Result<Vec<MetadataMap>>;
 
     fn search(&self, source_id: &str, query: &str, limit: u32) -> zbus::Result<Vec<MetadataMap>>;
+
+    /// Add an item to a container that `Browse` marked `batahola:writable`,
+    /// and return its id.
+    ///
+    /// `item` uses the vocabulary `Browse` returns. An `mpris:trackid` of the
+    /// same source copies that item, which is how a station found in a
+    /// directory is saved; without one, `xesam:title` and `xesam:url`
+    /// describe a new one.
+    ///
+    /// Since protocol 1.5.
+    fn add_item(&self, source_id: &str, path: &str, item: MetadataMap) -> zbus::Result<String>;
+
+    /// Change the given fields of an item; absent ones stay as they are.
+    ///
+    /// Since protocol 1.5.
+    fn update_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+        changes: MetadataMap,
+    ) -> zbus::Result<()>;
+
+    /// Remove an item from a container.
+    ///
+    /// Since protocol 1.5.
+    fn remove_item(&self, source_id: &str, path: &str, item_id: &str) -> zbus::Result<()>;
 
     /// Apply volume at the source. Only called when the source advertised
     /// `OWN_VOLUME`, so that the graph does not attenuate a second time.

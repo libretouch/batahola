@@ -23,7 +23,10 @@ struct SourceService {
 fn to_fdo(err: batahola_core::Error) -> zbus::fdo::Error {
     match err {
         batahola_core::Error::Unsupported { .. } => zbus::fdo::Error::NotSupported(err.to_string()),
-        batahola_core::Error::UnknownSource(_) => zbus::fdo::Error::UnknownObject(err.to_string()),
+        batahola_core::Error::UnknownSource(_) | batahola_core::Error::UnknownItem(_) => {
+            zbus::fdo::Error::UnknownObject(err.to_string())
+        }
+        batahola_core::Error::InvalidItem(_) => zbus::fdo::Error::InvalidArgs(err.to_string()),
         other => zbus::fdo::Error::Failed(other.to_string()),
     }
 }
@@ -117,6 +120,53 @@ impl SourceService {
             .await
             .map_err(to_fdo)?;
         Ok(items.iter().map(batahola_ipc::metadata::encode).collect())
+    }
+
+    async fn add_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item: MetadataMap,
+    ) -> zbus::fdo::Result<String> {
+        self.handler
+            .add_item(
+                &SourceId::new(source_id),
+                path,
+                &batahola_ipc::metadata::decode(&item),
+            )
+            .await
+            .map(|id| id.as_str().to_owned())
+            .map_err(to_fdo)
+    }
+
+    async fn update_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+        changes: MetadataMap,
+    ) -> zbus::fdo::Result<()> {
+        self.handler
+            .update_item(
+                &SourceId::new(source_id),
+                path,
+                &TrackId::new(item_id),
+                &batahola_ipc::metadata::decode(&changes),
+            )
+            .await
+            .map_err(to_fdo)
+    }
+
+    async fn remove_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+    ) -> zbus::fdo::Result<()> {
+        self.handler
+            .remove_item(&SourceId::new(source_id), path, &TrackId::new(item_id))
+            .await
+            .map_err(to_fdo)
     }
 
     #[allow(clippy::cast_possible_truncation)]

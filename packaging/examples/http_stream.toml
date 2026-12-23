@@ -2,9 +2,11 @@
 # Installs to /etc/batahola/plugins.d/http_stream.toml.
 #
 # The daemon never parses this file — the plugin reads it via
-# `PluginConfig::load_settings`. A missing file yields working defaults: no
-# stations, so the source registers but has nothing to play until one is
-# added here.
+# `PluginConfig::load_settings`. A missing file yields working defaults.
+#
+# Stations need not be listed here: they are found in the online directory and
+# saved from a control surface, which keeps them in the plugin's state
+# directory. Listed ones are offered as well, and cannot be changed there.
 
 display_name = "Internet Radio"
 
@@ -23,6 +25,14 @@ connect_timeout_ms = 5000
 # up to the second, indefinitely, for as long as the source stays active.
 reconnect_delay_ms = 500
 max_reconnect_delay_ms = 30000
+
+# Servers of the station directory, tried in order: Radio Browser
+# (https://www.radio-browser.info) or anything with its API. Asked only when
+# someone browses, searches or plays; [] turns the directory off.
+directory_servers = [
+    "https://all.api.radio-browser.info",
+    "https://de1.api.radio-browser.info",
+]
 
 # Sent as the `User-Agent` header. Some Icecast/Shoutcast servers block or
 # deprioritise requests carrying a generic library default.

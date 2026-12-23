@@ -327,6 +327,7 @@ dependencies = [
  "pipewire",
  "reqwest",
  "serde",
+ "serde_json",
  "symphonia",
  "tokio",
  "toml",

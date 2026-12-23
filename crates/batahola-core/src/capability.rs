@@ -68,6 +68,11 @@ bitflags! {
         /// links. It is not DRM and the daemon never claims that it is.
         const PROTECTED_CONTENT = 1 << 14;
 
+        /// Some of the source's containers belong to the user: items can be
+        /// added, updated and removed. Which ones is marked per browse
+        /// entry, see `TrackMetadata::writable`.
+        const EDITABLE = 1 << 15;
+
         /// The common set for a local, fully controllable library source.
         const LOCAL_LIBRARY = Self::PLAY.bits()
             | Self::PAUSE.bits()

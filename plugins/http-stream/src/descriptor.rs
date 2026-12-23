@@ -74,7 +74,11 @@ pub fn descriptor(display_name: &str) -> SourceDescriptor {
         display_name: display_name.to_owned(),
         capabilities: (SourceCapabilities::LIVE_STREAM
             | SourceCapabilities::BROWSE
-            | SourceCapabilities::SEARCH)
+            | SourceCapabilities::SEARCH
+            | SourceCapabilities::EDITABLE
+            // Connecting takes seconds and can fail, and a stop has to show:
+            // only the plugin knows which of these it is in.
+            | SourceCapabilities::REMOTE_DRIVEN)
             .bits(),
         format: placeholder_format().into(),
         icon_name: String::new(),

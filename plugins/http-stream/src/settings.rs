@@ -53,6 +53,16 @@ pub struct Settings {
     pub reconnect_delay_ms: u64,
     pub max_reconnect_delay_ms: u64,
 
+    /// Servers of the station directory, tried in order: the [Radio Browser]
+    /// API or anything compatible. The first name resolves to every live
+    /// server. An empty list turns the directory off.
+    ///
+    /// The directory is asked only when someone browses or searches it, or
+    /// plays a station of it that is not known here yet.
+    ///
+    /// [Radio Browser]: https://www.radio-browser.info
+    pub directory_servers: Vec<String>,
+
     /// Sent as the `User-Agent` header. Some Icecast/Shoutcast servers block
     /// or deprioritise requests carrying a generic library default.
     pub user_agent: String,
@@ -67,17 +77,12 @@ impl Default for Settings {
             connect_timeout_ms: 5_000,
             reconnect_delay_ms: 500,
             max_reconnect_delay_ms: 30_000,
+            directory_servers: vec![
+                "https://all.api.radio-browser.info".to_owned(),
+                "https://de1.api.radio-browser.info".to_owned(),
+            ],
             user_agent: "Batahola/0.1".to_owned(),
         }
-    }
-}
-
-impl Settings {
-    /// Find a configured station by id, as named by `Source1.Load`'s track
-    /// id or a browse/search entry's `mpris:trackid`.
-    #[must_use]
-    pub fn station(&self, id: &str) -> Option<&StationConfig> {
-        self.stations.iter().find(|s| s.id == id)
     }
 }
 
@@ -151,29 +156,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn station_looks_up_by_id() {
-        let settings = Settings {
-            stations: vec![
-                StationConfig {
-                    id: "a".into(),
-                    name: "A".into(),
-                    url: "http://a".into(),
-                    genre: None,
-                },
-                StationConfig {
-                    id: "b".into(),
-                    name: "B".into(),
-                    url: "http://b".into(),
-                    genre: None,
-                },
-            ],
-            ..Settings::default()
-        };
-        assert_eq!(settings.station("b").map(|s| s.name.as_str()), Some("B"));
-        assert!(settings.station("nope").is_none());
     }
 
     #[test]

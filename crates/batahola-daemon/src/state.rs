@@ -91,6 +91,28 @@ pub trait PluginLink: std::fmt::Debug + Send + Sync {
         query: &str,
         limit: u32,
     ) -> Result<Vec<TrackMetadata>, LinkError>;
+    async fn add_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item: &TrackMetadata,
+    ) -> Result<String, LinkError>;
+    async fn update_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+        changes: &TrackMetadata,
+    ) -> Result<(), LinkError>;
+    async fn remove_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+    ) -> Result<(), LinkError>;
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -171,6 +193,39 @@ impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
         (**self).search(plugin, source, query, limit).await
     }
 
+    async fn add_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item: &TrackMetadata,
+    ) -> Result<String, LinkError> {
+        (**self).add_item(plugin, source, path, item).await
+    }
+
+    async fn update_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+        changes: &TrackMetadata,
+    ) -> Result<(), LinkError> {
+        (**self)
+            .update_item(plugin, source, path, item_id, changes)
+            .await
+    }
+
+    async fn remove_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+    ) -> Result<(), LinkError> {
+        (**self).remove_item(plugin, source, path, item_id).await
+    }
+
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -184,8 +239,31 @@ impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
 /// A failed call into a plugin. Always logged and swallowed — a plugin that
 /// does not answer must not wedge the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct LinkError(pub String);
+#[error("{message}")]
+pub struct LinkError {
+    pub kind: LinkErrorKind,
+    pub message: String,
+}
+
+/// What a control surface can act on; everything else is only a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkErrorKind {
+    /// The plugin rejected the request's content.
+    Invalid,
+    /// The plugin knows no such item or path.
+    NotFound,
+    Failed,
+}
+
+#[cfg(test)]
+impl LinkError {
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            kind: LinkErrorKind::Failed,
+            message: message.into(),
+        }
+    }
+}
 
 /// Why a catalogue query failed.
 ///
@@ -698,28 +776,17 @@ impl<L: PluginLink> DaemonState<L> {
         was_suspended
     }
 
-    /// Activate a source and load a specific item within it — how a preset is
-    /// invoked.
+    /// Load a specific item of a source: the second half of
+    /// `Control1.ActivateSourceItem`, after [`Self::activate_source`].
     ///
-    /// The item id is opaque to the daemon and passed straight to the plugin.
-    /// Loading happens after activation, so the source owns the audio path by
-    /// the time it is told what to play.
-    pub async fn activate_source_item(&self, source_id: &str, item_id: &str) -> Result<(), Denial> {
-        self.activate_source(source_id).await?;
-
-        let source = SourceId::new(source_id);
-        let plugin = {
-            self.registry
-                .lock()
-                .await
-                .source(&source)
-                .map(|entry| entry.plugin.clone())
-        };
-        if let Some(plugin) = plugin {
-            let result = self.link.load(&plugin, &source, item_id).await;
-            log_link_error(result, "load", &source);
-        }
-        Ok(())
+    /// Its failure is reported, unlike a transport command's: whoever picked
+    /// the item is waiting for it, and only the plugin knows why it cannot
+    /// play.
+    pub async fn load_item(&self, source_id: &str, item_id: &str) -> Result<(), CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        let result = self.link.load(&plugin, &source, item_id).await;
+        log_link_error(result.clone(), "load", &source);
+        result.map_err(CatalogueError::Link)
     }
 
     /// Whether the audio path is currently released.
@@ -827,6 +894,50 @@ impl<L: PluginLink> DaemonState<L> {
         let (plugin, source) = self.owner_of(source_id).await?;
         self.link
             .search(&plugin, &source, query, limit)
+            .await
+            .map_err(CatalogueError::Link)
+    }
+
+    /// Add an item to one of a source's writable containers.
+    ///
+    /// Like browsing, the edits name their source, touch no routing state and
+    /// are not interpreted here: the plugin owns its lists.
+    pub async fn add_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item: &TrackMetadata,
+    ) -> Result<String, CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        self.link
+            .add_item(&plugin, &source, path, item)
+            .await
+            .map_err(CatalogueError::Link)
+    }
+
+    pub async fn update_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+        changes: &TrackMetadata,
+    ) -> Result<(), CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        self.link
+            .update_item(&plugin, &source, path, item_id, changes)
+            .await
+            .map_err(CatalogueError::Link)
+    }
+
+    pub async fn remove_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+    ) -> Result<(), CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        self.link
+            .remove_item(&plugin, &source, path, item_id)
             .await
             .map_err(CatalogueError::Link)
     }
@@ -1088,15 +1199,17 @@ impl<L: PluginLink> DaemonState<L> {
                 .source(&grant.source)
                 .map(|e| e.plugin.clone())
         };
+        let mut activated = true;
         if let Some(plugin) = plugin {
             if grant.changed {
                 let result = self
                     .link
                     .activate(&plugin, &grant.source, grant.cause)
                     .await;
+                activated = result.is_ok();
                 log_link_error(result, "activate", &grant.source);
             }
-            if grant.should_request_playback() {
+            if activated && grant.should_request_playback() {
                 let result = self.link.play(&plugin, &grant.source).await;
                 log_link_error(result, "play", &grant.source);
             }
@@ -1106,7 +1219,13 @@ impl<L: PluginLink> DaemonState<L> {
             {
                 let mut published = self.published.lock().await;
                 published.active_source = Some(grant.source.clone());
-                published.status = PlaybackStatus::Playing;
+                // A source that could not start -- a radio without a station --
+                // is selected, but not playing.
+                published.status = if activated {
+                    PlaybackStatus::Playing
+                } else {
+                    PlaybackStatus::Stopped
+                };
                 if grant.changed {
                     // A newly-linked source has not reported metadata yet; stale
                     // metadata from whatever it replaced must not linger.
@@ -1389,6 +1508,7 @@ mod tests {
         Seek(PluginId, SourceId, u64),
         Load(PluginId, SourceId, String),
         Browse(PluginId, SourceId, String),
+        Edit(SourceId, String),
         Search(PluginId, SourceId, String, u32),
         SetVolume(PluginId, SourceId, f32),
     }
@@ -1403,6 +1523,8 @@ mod tests {
         /// Make `set_volume` fail, standing in for a phone without absolute
         /// volume or a transport that went away.
         refuse_volume: std::sync::atomic::AtomicBool,
+        /// Make `activate` fail, standing in for a radio without a station.
+        refuse_activation: std::sync::atomic::AtomicBool,
     }
 
     impl FakeLink {
@@ -1424,6 +1546,12 @@ mod tests {
             cause: ActivationCause,
         ) -> Result<(), LinkError> {
             self.push(Event::Activate(plugin.clone(), source.clone(), cause));
+            if self
+                .refuse_activation
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(LinkError::failed("nothing to play"));
+            }
             Ok(())
         }
 
@@ -1494,7 +1622,7 @@ mod tests {
             ));
             self.catalogue
                 .clone()
-                .ok_or_else(|| LinkError("browse is not supported".to_owned()))
+                .ok_or_else(|| LinkError::failed("browse is not supported"))
         }
 
         async fn search(
@@ -1512,7 +1640,53 @@ mod tests {
             ));
             self.catalogue
                 .clone()
-                .ok_or_else(|| LinkError("search is not supported".to_owned()))
+                .ok_or_else(|| LinkError::failed("search is not supported"))
+        }
+
+        async fn add_item(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            path: &str,
+            item: &TrackMetadata,
+        ) -> Result<String, LinkError> {
+            self.push(Event::Edit(
+                source.clone(),
+                format!("{plugin} add {path} {:?}", item.title),
+            ));
+            Ok("new".to_owned())
+        }
+
+        async fn update_item(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            path: &str,
+            item_id: &str,
+            changes: &TrackMetadata,
+        ) -> Result<(), LinkError> {
+            self.push(Event::Edit(
+                source.clone(),
+                format!("{plugin} update {path} {item_id} {:?}", changes.title),
+            ));
+            Ok(())
+        }
+
+        async fn remove_item(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            path: &str,
+            item_id: &str,
+        ) -> Result<(), LinkError> {
+            self.push(Event::Edit(
+                source.clone(),
+                format!("{plugin} remove {path} {item_id}"),
+            ));
+            Err(LinkError {
+                kind: LinkErrorKind::NotFound,
+                message: "gone".to_owned(),
+            })
         }
 
         async fn set_volume(
@@ -1530,7 +1704,7 @@ mod tests {
                 .refuse_volume
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                return Err(LinkError("source does not support set_volume".into()));
+                return Err(LinkError::failed("source does not support set_volume"));
             }
             Ok(())
         }
@@ -2057,9 +2231,10 @@ mod tests {
         // How a preset resolves: the source must own the path before being
         // told what to play, or the load lands on an inactive source.
         let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
         harness
             .state
-            .activate_source_item("cast0", "cast:playlist:42")
+            .load_item("cast0", "cast:playlist:42")
             .await
             .unwrap();
 
@@ -2085,11 +2260,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_source_that_cannot_start_is_selected_but_not_playing() {
+        let harness = Harness::new();
+        harness
+            .link
+            .refuse_activation
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        harness.state.activate_source("bt0").await.unwrap();
+
+        assert_eq!(
+            harness.state.active_source().await,
+            Some(SourceId::new("bt0"))
+        );
+        assert_eq!(harness.state.status().await, PlaybackStatus::Stopped);
+
+        // An item of it can still be played, and the source says so.
+        harness.state.load_item("bt0", "x").await.unwrap();
+        harness
+            .state
+            .report_status("bt0", PlaybackStatus::Playing)
+            .await;
+        assert_eq!(harness.state.status().await, PlaybackStatus::Playing);
+    }
+
+    #[tokio::test]
     async fn an_unknown_source_item_is_refused_without_loading() {
         let harness = Harness::new();
         assert_eq!(
-            harness.state.activate_source_item("nope", "anything").await,
-            Err(Denial::UnknownSource)
+            harness.state.load_item("nope", "anything").await,
+            Err(CatalogueError::UnknownSource)
         );
         assert!(harness.link.events().is_empty());
     }
@@ -2942,9 +3141,49 @@ mod tests {
         let h = Harness::with_catalogue(None);
         assert_eq!(
             h.state.browse("cast0", "").await,
-            Err(CatalogueError::Link(LinkError(
-                "browse is not supported".to_owned()
+            Err(CatalogueError::Link(LinkError::failed(
+                "browse is not supported"
             )))
+        );
+    }
+
+    #[tokio::test]
+    async fn edits_reach_the_owning_plugin_and_keep_its_kind_of_error() {
+        let h = Harness::new();
+        let item = station("rb:1", "Radio One");
+
+        assert_eq!(
+            h.state.add_item("cast0", "/my", &item).await.unwrap(),
+            "new"
+        );
+        h.state
+            .update_item("cast0", "/my", "new", &item)
+            .await
+            .unwrap();
+        let error = h.state.remove_item("cast0", "/my", "x").await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            CatalogueError::Link(LinkError {
+                kind: LinkErrorKind::NotFound,
+                ..
+            })
+        ));
+        assert!(matches!(
+            h.state.add_item("nope", "/my", &item).await,
+            Err(CatalogueError::UnknownSource)
+        ));
+        let edits = h
+            .link
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, Event::Edit(..)))
+            .count();
+        assert_eq!(edits, 3);
+        assert_eq!(
+            h.state.active_source().await,
+            None,
+            "editing activates nothing"
         );
     }
 

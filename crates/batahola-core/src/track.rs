@@ -41,6 +41,19 @@ pub struct TrackMetadata {
     /// the metadata of a playing item, which is why it does not appear in
     /// [`Self::display_label`]'s fallbacks.
     pub container_path: Option<String>,
+    /// A line of further description, such as a station's country and codec.
+    pub comment: Option<String>,
+    /// Where the item's media is, for items a user may enter or edit by
+    /// address, such as a radio station.
+    pub url: Option<String>,
+    /// For a browse result: whether the user may change it.
+    ///
+    /// On a container, items can be added to it; on anything else, the entry
+    /// itself can be updated and removed. Only sources advertising
+    /// [`SourceCapabilities::EDITABLE`] set this.
+    ///
+    /// [`SourceCapabilities::EDITABLE`]: crate::SourceCapabilities::EDITABLE
+    pub writable: bool,
 }
 
 impl TrackMetadata {

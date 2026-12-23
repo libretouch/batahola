@@ -19,9 +19,11 @@ use batahola_plugin::PluginContext;
 
 use crate::{
     decode::{self, DecodeSettings},
-    descriptor, playback,
+    descriptor,
+    library::Station,
+    playback,
     ring::{self, Samples},
-    settings::{Settings, StationConfig},
+    settings::Settings,
 };
 
 fn decode_settings(settings: &Settings) -> DecodeSettings {
@@ -34,27 +36,45 @@ fn decode_settings(settings: &Settings) -> DecodeSettings {
     }
 }
 
+/// Ends the decode thread it belongs to when dropped, so that no path out of a
+/// session -- an error half way, a start that was cancelled -- leaves one
+/// running.
+#[derive(Debug)]
+struct Decoding(Arc<AtomicBool>);
+
+impl Decoding {
+    fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Probe `station` by connecting and decoding until its format is known,
 /// pushing whatever decodes onto `ring` as it goes. Returns once the format
 /// is known; decoding continues in the background regardless.
 async fn probe(
-    station: &StationConfig,
+    station: &Station,
     settings: &Settings,
     ring: &Samples,
-) -> Result<(decode::Format, Arc<AtomicBool>)> {
-    let stop = Arc::new(AtomicBool::new(false));
+) -> Result<(decode::Format, Decoding)> {
+    let decoding = Decoding(Arc::default());
     let (format_tx, format_rx) = tokio::sync::oneshot::channel();
     decode::spawn(
         station.url.clone(),
         decode_settings(settings),
         Arc::clone(ring),
-        Arc::clone(&stop),
+        Arc::clone(&decoding.0),
         format_tx,
     );
     let format = format_rx
         .await
         .map_err(|_| Error::Audio(format!("{}: decode thread ended unexpectedly", station.id)))??;
-    Ok((format, stop))
+    Ok((format, decoding))
 }
 
 async fn apply_format(
@@ -70,7 +90,7 @@ async fn apply_format(
         .map_err(|err| Error::Audio(format!("updating the declared stream format: {err}")))
 }
 
-async fn report_metadata(context: &PluginContext, source: &SourceId, station: &StationConfig) {
+async fn report_metadata(context: &PluginContext, source: &SourceId, station: &Station) {
     let meta = crate::catalogue::metadata_for(source, station);
     if let Err(err) = context.report_metadata(source, &meta).await {
         tracing::warn!(%err, station = %station.id, "report_metadata failed");
@@ -86,8 +106,8 @@ pub struct Session {
     playback: playback::PlaybackNode,
     ring: Samples,
     decode_settings: DecodeSettings,
-    stop_current: Arc<AtomicBool>,
-    pub station: StationConfig,
+    decoding: Decoding,
+    pub station: Station,
 }
 
 impl Session {
@@ -97,11 +117,11 @@ impl Session {
         context: &PluginContext,
         source: &SourceId,
         display_name: &str,
-        station: StationConfig,
+        station: Station,
         settings: &Settings,
     ) -> Result<Self> {
         let ring = ring::new_ring();
-        let (format, stop) = probe(&station, settings, &ring).await?;
+        let (format, decoding) = probe(&station, settings, &ring).await?;
 
         // Must happen before `announce_node`: the daemon reads the
         // descriptor's format at that point to decide how to resample this
@@ -109,7 +129,7 @@ impl Session {
         // `batahola-daemon`.
         apply_format(context, display_name, format).await?;
 
-        let node_name = format!("batahola-http-stream-{}", station.id);
+        let node_name = format!("batahola-http-stream-{}", station.id.replace(':', "-"));
         let ring_for_thread = Arc::clone(&ring);
         let (playback_node, node_id) = tokio::task::spawn_blocking(move || {
             playback::PlaybackNode::spawn(node_name, format, ring_for_thread)
@@ -129,7 +149,7 @@ impl Session {
             playback: playback_node,
             ring,
             decode_settings: decode_settings(settings),
-            stop_current: stop,
+            decoding,
             station,
         })
     }
@@ -138,7 +158,15 @@ impl Session {
     /// [`Self::resume`] does not need to recreate the PipeWire node —
     /// `Control1.Stop`'s contract, see the module docs.
     pub fn stop_decode(&self) {
-        self.stop_current.store(true, Ordering::Relaxed);
+        self.decoding.stop();
+        // What is buffered would play on for seconds.
+        self.clear();
+    }
+
+    /// Whether [`Self::stop_decode`] was the last thing asked of it.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.decoding.0.load(Ordering::Relaxed)
     }
 
     /// Resume decoding the same station into the same node — the `play()`
@@ -150,30 +178,27 @@ impl Session {
     /// case is a few stray milliseconds at the seam rather than stale audio
     /// blocking the new stream.
     pub fn resume(&mut self) {
-        {
-            let mut queue = self
-                .ring
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            queue.clear();
-        }
-        let stop = Arc::new(AtomicBool::new(false));
+        self.decoding.stop();
+        self.clear();
+        let decoding = Decoding(Arc::default());
         // The format is already fixed by the running node; nothing reads
-        // this station's format again, so the reply is not worth waiting on.
-        let (format_tx, _format_rx) = tokio::sync::oneshot::channel();
+        // this station's format again. With nobody waiting for it, the thread
+        // also keeps trying if the station does not answer at first.
+        let (format_tx, _) = tokio::sync::oneshot::channel();
         decode::spawn(
             self.station.url.clone(),
             self.decode_settings.clone(),
             Arc::clone(&self.ring),
-            Arc::clone(&stop),
+            Arc::clone(&decoding.0),
             format_tx,
         );
-        self.stop_current = stop;
+        self.decoding = decoding;
     }
-}
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.stop_decode();
+    fn clear(&self) {
+        self.ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }

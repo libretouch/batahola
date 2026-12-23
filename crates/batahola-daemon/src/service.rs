@@ -29,7 +29,9 @@ use crate::{
     config::DaemonConfig,
     fade,
     registry::{Denial, Registry},
-    state::{CatalogueError, DaemonState, LinkError, PluginLink, Published, RegisterError},
+    state::{
+        CatalogueError, DaemonState, LinkError, LinkErrorKind, PluginLink, Published, RegisterError,
+    },
 };
 
 /// The production [`PluginLink`]: one `Source1` proxy per call, built fresh
@@ -56,7 +58,15 @@ impl BusPluginLink {
 // as a `map_err` function pointer at every call site below.
 #[allow(clippy::needless_pass_by_value)]
 fn to_link_error(err: zbus::Error) -> LinkError {
-    LinkError(err.to_string())
+    use zbus::fdo::Error as Fdo;
+
+    let message = err.to_string();
+    let (kind, message) = match Fdo::from(err) {
+        Fdo::InvalidArgs(detail) => (LinkErrorKind::Invalid, detail),
+        Fdo::UnknownObject(detail) => (LinkErrorKind::NotFound, detail),
+        _ => (LinkErrorKind::Failed, message),
+    };
+    LinkError { kind, message }
 }
 
 #[async_trait]
@@ -179,6 +189,49 @@ impl PluginLink for BusPluginLink {
         Ok(items.iter().map(metadata::decode).collect())
     }
 
+    async fn add_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item: &TrackMetadata,
+    ) -> Result<String, LinkError> {
+        self.proxy(plugin)
+            .await?
+            .add_item(source.as_str(), path, metadata::encode(item))
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn update_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+        changes: &TrackMetadata,
+    ) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .update_item(source.as_str(), path, item_id, metadata::encode(changes))
+            .await
+            .map_err(to_link_error)
+    }
+
+    async fn remove_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+    ) -> Result<(), LinkError> {
+        self.proxy(plugin)
+            .await?
+            .remove_item(source.as_str(), path, item_id)
+            .await
+            .map_err(to_link_error)
+    }
+
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -243,7 +296,11 @@ fn catalogue_to_fdo(err: CatalogueError) -> zbus::fdo::Error {
         // Passed through rather than flattened: the plugin's own message is
         // the only signal a control surface gets about *why* — unsupported,
         // offline, or a bad path.
-        CatalogueError::Link(err) => zbus::fdo::Error::Failed(err.to_string()),
+        CatalogueError::Link(err) => match err.kind {
+            LinkErrorKind::Invalid => zbus::fdo::Error::InvalidArgs(err.message),
+            LinkErrorKind::NotFound => zbus::fdo::Error::UnknownObject(err.message),
+            LinkErrorKind::Failed => zbus::fdo::Error::Failed(err.message),
+        },
     }
 }
 
@@ -468,17 +525,15 @@ impl ControlService {
 
     /// Activate a source and load an item within it — how a preset resolves.
     async fn activate_source_item(&self, source_id: &str, item_id: &str) -> zbus::fdo::Result<()> {
+        // Published before the load, which may take seconds to connect to
+        // something: whoever wakes the device on an activation can do so
+        // meanwhile, and the activation stands even if the load fails.
+        self.activate_source(source_id).await?;
+
         let before = self.0.daemon.snapshot().await;
-        let was_suspended = self.0.daemon.suspended().await;
-        self.0
-            .daemon
-            .activate_source_item(source_id, item_id)
-            .await
-            .map_err(denial_to_fdo)?;
+        let loaded = self.0.daemon.load_item(source_id, item_id).await;
         publish_changes(&self.0, before).await;
-        publish_suspended(&self.0, was_suspended).await;
-        announce_activation(&self.0, source_id, ActivationCause::UserSelected).await;
-        Ok(())
+        loaded.map_err(catalogue_to_fdo)
     }
 
     /// Release the audio path so the sink can close and the codec suspend.
@@ -557,6 +612,46 @@ impl ControlService {
             .await
             .map_err(catalogue_to_fdo)?;
         Ok(items.iter().map(metadata::encode).collect())
+    }
+
+    async fn add_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item: MetadataMap,
+    ) -> zbus::fdo::Result<String> {
+        self.0
+            .daemon
+            .add_item(source_id, path, &metadata::decode(&item))
+            .await
+            .map_err(catalogue_to_fdo)
+    }
+
+    async fn update_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+        changes: MetadataMap,
+    ) -> zbus::fdo::Result<()> {
+        self.0
+            .daemon
+            .update_item(source_id, path, item_id, &metadata::decode(&changes))
+            .await
+            .map_err(catalogue_to_fdo)
+    }
+
+    async fn remove_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+    ) -> zbus::fdo::Result<()> {
+        self.0
+            .daemon
+            .remove_item(source_id, path, item_id)
+            .await
+            .map_err(catalogue_to_fdo)
     }
 
     #[zbus(property)]

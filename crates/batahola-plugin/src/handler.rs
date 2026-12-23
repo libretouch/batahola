@@ -124,6 +124,37 @@ pub trait SourceHandler: std::fmt::Debug + Send + Sync {
         Err(unsupported(source, "search"))
     }
 
+    /// Add an item to a writable container and return its id.
+    ///
+    /// Requires `SourceCapabilities::EDITABLE`. An `item` with an id copies
+    /// that item of this source; one without is described by its title and
+    /// url. The plugin validates and persists; the daemon only routes.
+    async fn add_item(
+        &self,
+        source: &SourceId,
+        _path: &str,
+        _item: &TrackMetadata,
+    ) -> Result<TrackId> {
+        Err(unsupported(source, "add_item"))
+    }
+
+    /// Change an item in a writable container; fields absent from `changes`
+    /// stay as they are.
+    async fn update_item(
+        &self,
+        source: &SourceId,
+        _path: &str,
+        _item: &TrackId,
+        _changes: &TrackMetadata,
+    ) -> Result<()> {
+        Err(unsupported(source, "update_item"))
+    }
+
+    /// Remove an item from a writable container.
+    async fn remove_item(&self, source: &SourceId, _path: &str, _item: &TrackId) -> Result<()> {
+        Err(unsupported(source, "remove_item"))
+    }
+
     /// Apply volume at the source. Only called for sources advertising
     /// `OWN_VOLUME`; everything else is attenuated in the graph instead.
     async fn set_volume(&self, source: &SourceId, _volume: Volume) -> Result<()> {

@@ -98,7 +98,7 @@ fn run(
                 decode_loop(&mut session, ring, capacity, stop);
             }
             Err(err) => {
-                if let Some(tx) = format_tx.take() {
+                if let Some(tx) = format_tx.take_if(|tx| !tx.is_closed()) {
                     // The station never played at all; the caller is still
                     // waiting on this and can surface the failure instead of
                     // this thread retrying silently forever against a URL
@@ -153,6 +153,59 @@ struct Session {
     first_samples: Vec<f32>,
 }
 
+/// Request `url`, following one playlist if that is what it turns out to be:
+/// the address a station publishes is often a `.m3u` or `.pls` file naming the
+/// stream.
+fn open(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Result<reqwest::blocking::Response, Error> {
+    let get = |url: &str| {
+        client
+            .get(url)
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .map_err(|err| Error::Audio(format!("connecting to {url}: {err}")))
+    };
+    let response = get(url)?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !is_playlist(content_type) {
+        return Ok(response);
+    }
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(response, 64 * 1024), &mut text)
+        .map_err(|err| Error::Audio(format!("reading {url}: {err}")))?;
+    let stream = playlist_entry(&String::from_utf8_lossy(&text))
+        .ok_or_else(|| Error::Audio(format!("{url}: no stream in this playlist")))?;
+    tracing::debug!(%url, %stream, "following a playlist");
+    get(&stream)
+}
+
+fn is_playlist(content_type: &str) -> bool {
+    let content_type = content_type.to_ascii_lowercase();
+    content_type.contains("mpegurl") || content_type.contains("scpls")
+}
+
+/// The first stream of an M3U or PLS playlist. HLS uses the M3U format for
+/// something else, lists of short segments, which this plugin cannot play.
+fn playlist_entry(text: &str) -> Option<String> {
+    if text.contains("#EXT-X-") {
+        return None;
+    }
+    text.lines()
+        .map(str::trim)
+        .map(|line| match line.split_once('=') {
+            Some((key, value)) if key.to_ascii_lowercase().starts_with("file") => value.trim(),
+            _ => line,
+        })
+        .find(|line| line.starts_with("http://") || line.starts_with("https://"))
+        .map(str::to_owned)
+}
+
 fn connect_and_probe(url: &str, settings: &DecodeSettings) -> Result<Session, Error> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(settings.connect_timeout)
@@ -160,11 +213,7 @@ fn connect_and_probe(url: &str, settings: &DecodeSettings) -> Result<Session, Er
         .build()
         .map_err(|err| Error::Audio(format!("building the HTTP client: {err}")))?;
 
-    let response = client
-        .get(url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|err| Error::Audio(format!("connecting to {url}: {err}")))?;
+    let response = open(&client, url)?;
 
     let mss = MediaSourceStream::new(
         Box::new(ReadOnlySource::new(response)),
@@ -297,6 +346,31 @@ fn downmix(samples: &[f32], input_channels: usize, output_channels: u16) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_playlist_names_its_first_stream() {
+        assert_eq!(
+            playlist_entry("#EXTM3U\r\n#EXTINF:-1,Radio\r\nhttp://a.example/live?x=1\r\n"),
+            Some("http://a.example/live?x=1".to_owned())
+        );
+        assert_eq!(
+            playlist_entry("[playlist]\nNumberOfEntries=1\nFile1=https://a.example/live\n"),
+            Some("https://a.example/live".to_owned())
+        );
+        assert_eq!(
+            playlist_entry("#EXTM3U\n#EXT-X-VERSION:3\nhttp://a/1.ts"),
+            None
+        );
+        assert_eq!(playlist_entry("not a playlist"), None);
+    }
+
+    #[test]
+    fn playlists_are_told_by_their_type() {
+        assert!(is_playlist("audio/x-mpegurl"));
+        assert!(is_playlist("application/vnd.apple.mpegurl; charset=utf-8"));
+        assert!(is_playlist("audio/x-scpls"));
+        assert!(!is_playlist("audio/mpeg"));
+    }
 
     #[test]
     fn output_channels_clamps_to_mono_or_stereo() {
