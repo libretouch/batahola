@@ -342,6 +342,8 @@ pub struct DaemonState<L: PluginLink> {
     /// the source that asked for it. See [`Self::poll_node_matches`].
     node_matches: Mutex<BTreeMap<SourceId, BTreeMap<String, String>>>,
     published: Mutex<Published>,
+    /// The last metadata of every source, active or not.
+    reported_metadata: Mutex<BTreeMap<SourceId, TrackMetadata>>,
     /// Whether the audio path has been released for device standby.
     ///
     /// A control daemon owns the device's power state; this is only the audio
@@ -387,6 +389,7 @@ impl<L: PluginLink> DaemonState<L> {
             settled: Notify::new(),
             streams: Mutex::new(BTreeMap::new()),
             node_matches: Mutex::new(BTreeMap::new()),
+            reported_metadata: Mutex::new(BTreeMap::new()),
             published: Mutex::new(Published::default()),
             suspended: Mutex::new(false),
             resume_source: Mutex::new(None),
@@ -676,6 +679,13 @@ impl<L: PluginLink> DaemonState<L> {
     /// source (in which case `Control1.Metadata` changed).
     pub async fn report_metadata(&self, source_id: &str, metadata: TrackMetadata) -> bool {
         let source = SourceId::new(source_id);
+        // Kept first, then checked: a source that starts by itself describes
+        // its track before it asks for the path, and gets it published once
+        // it holds it.
+        self.reported_metadata
+            .lock()
+            .await
+            .insert(source.clone(), metadata.clone());
         let is_active = { self.registry.lock().await.active() == Some(&source) };
         if is_active {
             self.published.lock().await.metadata = metadata;
@@ -688,6 +698,9 @@ impl<L: PluginLink> DaemonState<L> {
     /// ignored, per the interface contract.
     pub async fn report_status(&self, source_id: &str, status: PlaybackStatus) -> bool {
         let source = SourceId::new(source_id);
+        if status == PlaybackStatus::Stopped {
+            self.reported_metadata.lock().await.remove(&source);
+        }
         let applies = {
             let registry = self.registry.lock().await;
             registry.active() == Some(&source)
@@ -1227,9 +1240,15 @@ impl<L: PluginLink> DaemonState<L> {
                     PlaybackStatus::Stopped
                 };
                 if grant.changed {
-                    // A newly-linked source has not reported metadata yet; stale
-                    // metadata from whatever it replaced must not linger.
-                    published.metadata = TrackMetadata::default();
+                    // What this source last said about itself, if anything:
+                    // metadata of whatever it replaced must not linger.
+                    published.metadata = self
+                        .reported_metadata
+                        .lock()
+                        .await
+                        .get(&grant.source)
+                        .cloned()
+                        .unwrap_or_default();
                 }
             }
             if grant.changed {
@@ -1394,7 +1413,14 @@ impl<L: PluginLink> DaemonState<L> {
     /// operations that drop a source (a plugin vanishing, a refreshed source
     /// list) update `Registry` directly rather than going through a grant.
     async fn resync_active(&self) {
-        let now_active = { self.registry.lock().await.active().cloned() };
+        let now_active = {
+            let registry = self.registry.lock().await;
+            self.reported_metadata
+                .lock()
+                .await
+                .retain(|source, _| registry.source(source).is_some());
+            registry.active().cloned()
+        };
         let mut published = self.published.lock().await;
         if published.active_source != now_active {
             let is_none = now_active.is_none();
@@ -3034,6 +3060,26 @@ mod tests {
     }
 
     // --- metadata and status --------------------------------------------
+
+    #[tokio::test]
+    async fn metadata_reported_before_the_path_is_granted_is_published_with_it() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        let track = TrackMetadata {
+            title: Some("Next".into()),
+            ..TrackMetadata::default()
+        };
+        assert!(!h.state.report_metadata("bt0", track.clone()).await);
+        assert!(h.state.request_activation("bt0").await);
+        assert_eq!(h.state.metadata().await, track);
+
+        // Not once it stopped.
+        h.state.activate_source("cast0").await.unwrap();
+        assert_eq!(h.state.metadata().await, TrackMetadata::default());
+        h.state.report_status("bt0", PlaybackStatus::Stopped).await;
+        assert!(h.state.request_activation("bt0").await);
+        assert_eq!(h.state.metadata().await, TrackMetadata::default());
+    }
 
     #[tokio::test]
     async fn metadata_for_an_inactive_source_is_ignored() {
