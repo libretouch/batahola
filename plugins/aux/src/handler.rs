@@ -106,12 +106,13 @@ impl SourceHandler for AuxHandler {
             tracing::warn!(%err, "announce_node_match at startup failed");
         }
 
+        // Again after a daemon restart, when the gate is already running.
         #[cfg(feature = "signal-gate")]
-        self.start_signal_gate(&context);
+        if self.ctx.get().is_none() {
+            self.start_signal_gate(&context);
+        }
 
-        // `OnceLock::set` only fails if `started` is somehow called twice;
-        // the SDK calls it once, so a failure here just means a hypothetical
-        // later call is silently ignored rather than panicking the plugin.
+        // Fails on a re-registration; the first context stays valid.
         let _ = self.ctx.set(context);
     }
 

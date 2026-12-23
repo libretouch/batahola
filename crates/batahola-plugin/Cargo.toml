@@ -13,6 +13,7 @@ batahola-ipc = { workspace = true }
 zbus = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
 async-trait = { workspace = true }
+futures-util = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }

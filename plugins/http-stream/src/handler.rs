@@ -232,9 +232,7 @@ impl SourceHandler for RadioHandler {
     }
 
     async fn started(&self, context: PluginContext) {
-        // `OnceLock::set` only fails if `started` runs twice; the SDK calls
-        // it once, so a hypothetical later call is silently ignored rather
-        // than panicking the plugin — same as `plugins/aux`.
+        // Fails on a re-registration; the first context stays valid.
         let _ = self.radio.ctx.set(context);
     }
 

@@ -837,15 +837,14 @@ async fn tick_node_matches(app: AppState) {
     }
 }
 
-/// Open the bus named by [`DEFAULT_BUS_ADDRESS_ENV`], or the session bus, and
-/// claim [`DAEMON_BUS_NAME`].
+/// Open the bus named by [`DEFAULT_BUS_ADDRESS_ENV`], or the session bus.
 async fn connect() -> anyhow::Result<Connection> {
     let address = std::env::var(DEFAULT_BUS_ADDRESS_ENV).ok();
     let builder = match address {
         Some(address) => connection::Builder::address(address.as_str()),
         None => connection::Builder::session(),
     };
-    Ok(builder.name(DAEMON_BUS_NAME).build().await?)
+    Ok(builder.build().await?)
 }
 
 async fn shutdown_signal() {
@@ -904,6 +903,10 @@ pub(crate) async fn serve(
         .object_server()
         .at(DAEMON_OBJECT_PATH, ControlService(app.clone()))
         .await?;
+    // Only now: a call that arrives under the name before the interfaces are
+    // there is never answered, and a plugin starting along with the daemon
+    // would wait for its registration forever.
+    connection.request_name(DAEMON_BUS_NAME).await?;
 
     tokio::spawn(watch_liveness(connection.clone(), app.clone()));
     tokio::spawn(tick_fades(app.clone()));

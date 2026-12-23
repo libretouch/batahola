@@ -312,6 +312,35 @@ impl DeviceRegistry {
         state.is_streaming() && !previous.is_some_and(TransportState::is_streaming)
     }
 
+    /// Take in every object BlueZ has, in whatever order it lists them.
+    pub fn load(&mut self, objects: &zbus::fdo::ManagedObjects) {
+        for (path, interfaces) in objects {
+            for (interface, props) in interfaces {
+                match interface.as_str() {
+                    DEVICE_INTERFACE => {
+                        self.upsert_device(path.to_string(), DeviceState::from_properties(props));
+                    }
+                    "org.bluez.MediaPlayer1" => self.upsert_player(path.to_string()),
+                    "org.bluez.MediaTransport1" => {
+                        self.upsert_transport(path.to_string());
+                        if let Some(state) = get_string(props, "State") {
+                            self.apply_transport_state(path, TransportState::from_bluez(&state));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Whether the phone at `device_path` is sending audio.
+    #[must_use]
+    pub fn is_streaming(&self, device_path: &str) -> bool {
+        self.transport_for_device(device_path)
+            .and_then(|path| self.transports.get(path))
+            .is_some_and(|state| state.is_streaming())
+    }
+
     pub fn remove_transport(&mut self, path: &str) {
         self.transports.remove(path);
     }

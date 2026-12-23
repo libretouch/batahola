@@ -24,8 +24,14 @@ pub trait SourceHandler: std::fmt::Debug + Send + Sync {
     /// [`PluginContext::update_sources`](crate::PluginContext::update_sources).
     async fn sources(&self) -> Vec<SourceDescriptor>;
 
-    /// Called once, after registration succeeds, with the handle for calling
+    /// Called after every successful registration, with the handle for calling
     /// back into the daemon.
+    ///
+    /// The first call is at startup; another follows whenever the daemon was
+    /// restarted. A new daemon knows only what registration told it, so
+    /// anything announced since has to be announced again, while background
+    /// tasks from the first call are still running and must not be doubled.
+    /// An earlier context stays valid.
     ///
     /// This is how a plugin obtains a [`PluginContext`]. The other methods
     /// deliberately do not take one: almost everything a plugin needs to push

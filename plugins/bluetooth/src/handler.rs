@@ -18,9 +18,9 @@ use std::{
 use async_trait::async_trait;
 use batahola_core::{ActivationCause, Error as CoreError, Result as CoreResult, SourceId, Volume};
 use batahola_ipc::SourceDescriptor;
-use batahola_plugin::SourceHandler;
+use batahola_plugin::{PluginContext, SourceHandler};
 use futures_util::StreamExt;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch as watch_channel};
 use zbus::{Connection, proxy::CacheProperties};
 
 use crate::{
@@ -36,6 +36,7 @@ use crate::{
 const PLAYER_INTERFACE: &str = "org.bluez.MediaPlayer1";
 const TRANSPORT_INTERFACE: &str = "org.bluez.MediaTransport1";
 const BLUEZ_SERVICE: &str = "org.bluez";
+const RETRY_DELAY: Duration = Duration::from_secs(2);
 const ABSOLUTE_VOLUME_MAX: u16 = 127;
 
 fn unsupported(source: &SourceId, capability: &'static str) -> CoreError {
@@ -43,6 +44,15 @@ fn unsupported(source: &SourceId, capability: &'static str) -> CoreError {
         source_id: source.clone(),
         capability,
     }
+}
+
+/// Which newly announced devices ask for the audio path.
+#[derive(Debug, Clone, Copy)]
+enum Claim {
+    /// Any: it has just connected.
+    Connected,
+    /// Only one that is already streaming.
+    Streaming,
 }
 
 /// Watches BlueZ, keeps a [`DeviceRegistry`] up to date, and answers the
@@ -62,6 +72,9 @@ pub struct BluetoothHandler {
     registry: Arc<Mutex<DeviceRegistry>>,
     /// Transport proxies by object path; see [`Self::transport_proxy`].
     transports: Arc<Mutex<HashMap<String, MediaTransport1Proxy<'static>>>>,
+    /// Counts registrations. A daemon that restarted has forgotten the
+    /// devices, so each one makes the watch task announce them again.
+    registrations: Arc<watch_channel::Sender<u64>>,
 }
 
 impl BluetoothHandler {
@@ -73,6 +86,7 @@ impl BluetoothHandler {
             settings,
             registry: Arc::new(Mutex::new(DeviceRegistry::default())),
             transports: Arc::new(Mutex::new(HashMap::new())),
+            registrations: Arc::new(watch_channel::Sender::new(0)),
         }
     }
 
@@ -141,6 +155,33 @@ impl BluetoothHandler {
     /// Push the current source list, and announce/request-activate anything
     /// newly playable since `previously_playable`.
     async fn reconcile(&self, previously_playable: &mut HashSet<String>) {
+        self.announce(previously_playable, Claim::Connected).await;
+    }
+
+    /// Tell a daemon that knows nothing yet about every device, and what the
+    /// phones are doing.
+    ///
+    /// Only a phone that is streaming claims the audio path here. It did not
+    /// just connect: this plugin or the daemon restarted, and an idle phone
+    /// must not take over from whatever else is playing.
+    async fn announce_all(&self, objects: &zbus::fdo::ManagedObjects) -> HashSet<String> {
+        let mut playable = HashSet::new();
+        self.announce(&mut playable, Claim::Streaming).await;
+        for (path, interfaces) in objects {
+            for (interface, props) in interfaces {
+                match interface.as_str() {
+                    PLAYER_INTERFACE => self.handle_player_change(path.as_str(), props).await,
+                    TRANSPORT_INTERFACE => {
+                        self.handle_transport_change(path.as_str(), props).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        playable
+    }
+
+    async fn announce(&self, previously_playable: &mut HashSet<String>, claim: Claim) {
         let registry = self.registry.lock().await.clone();
 
         if let Err(err) = self.push.update_sources(&registry.sources()).await {
@@ -172,7 +213,11 @@ impl BluetoothHandler {
                 tracing::warn!(%err, %source_id, "announce_node_match failed");
             }
 
-            if self.settings.auto_activate {
+            let claims = match claim {
+                Claim::Connected => true,
+                Claim::Streaming => registry.is_streaming(path),
+            };
+            if self.settings.auto_activate && claims {
                 self.claim_path(&source_id).await;
             }
         }
@@ -310,6 +355,10 @@ impl BluetoothHandler {
 impl SourceHandler for BluetoothHandler {
     async fn sources(&self) -> Vec<SourceDescriptor> {
         self.registry.lock().await.sources()
+    }
+
+    async fn started(&self, _context: PluginContext) {
+        self.registrations.send_modify(|count| *count += 1);
     }
 
     async fn activate(&self, source: &SourceId, cause: ActivationCause) -> CoreResult<()> {
@@ -535,12 +584,21 @@ async fn spawn_known_property_watchers(
     }
 }
 
-/// Run until the BlueZ connection is lost. `batahola_plugin::run` (driven
-/// separately, see `main`) keeps the process alive regardless — this task
-/// losing its connection means no more device updates, not process exit.
+/// Follow BlueZ for as long as the plugin runs, starting over whenever
+/// bluetoothd is restarted or not there yet.
 pub async fn watch(handler: BluetoothHandler) {
-    if let Err(err) = watch_inner(&handler).await {
-        tracing::error!(%err, "bluetooth watch task ended");
+    loop {
+        match watch_inner(&handler).await {
+            Ok(()) => tracing::info!("bluetoothd went away; starting over"),
+            Err(err) => tracing::warn!(%err, "cannot follow bluetoothd; trying again"),
+        }
+        // Whatever was connected went with it.
+        *handler.registry.lock().await = DeviceRegistry::default();
+        handler.transports.lock().await.clear();
+        if let Err(err) = handler.push.update_sources(&[]).await {
+            tracing::debug!(%err, "update_sources failed");
+        }
+        tokio::time::sleep(RETRY_DELAY).await;
     }
 }
 
@@ -567,54 +625,30 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
     let mut added = om.receive_interfaces_added().await?;
     let mut removed = om.receive_interfaces_removed().await?;
 
-    // Initial sweep. Devices first, so the child-object pass below can resolve
-    // each player and transport back to its owning device regardless of the order
-    // `GetManagedObjects` happens to enumerate them in.
+    let mut bluez_changes = om.inner().receive_owner_changed().await?;
+
+    // Initial sweep, into the registry only.
     let objects = om.get_managed_objects().await?;
-    for (path, interfaces) in &objects {
-        let path = path.to_string();
-        for (interface, props) in interfaces {
-            if interface.as_str() == DEVICE_INTERFACE {
-                handler
-                    .registry
-                    .lock()
-                    .await
-                    .upsert_device(path.clone(), DeviceState::from_properties(props));
-            }
-        }
-    }
-
-    let mut previously_playable = HashSet::new();
-    handler.reconcile(&mut previously_playable).await;
-
-    for (path, interfaces) in &objects {
-        let path = path.to_string();
-        for (interface, props) in interfaces {
-            if interface.as_str() == PLAYER_INTERFACE {
-                handler.registry.lock().await.upsert_player(path.clone());
-                // Push whatever Status/Track BlueZ already had at startup —
-                // a phone that was already playing before this plugin
-                // launched should not have to change state again before its
-                // metadata shows up.
-                handler.handle_player_change(&path, props).await;
-            } else if interface.as_str() == TRANSPORT_INTERFACE {
-                handler.registry.lock().await.upsert_transport(path.clone());
-                handler.handle_transport_change(&path, props).await;
-            }
-        }
-    }
-
-    // A device only counts as playable once its transport is known, and the
-    // sweep above is where those arrive — so the first pass necessarily saw
-    // none of them. Without this second reconcile a phone that was already
-    // connected when the plugin started would stay unadvertised until some
-    // unrelated BlueZ signal happened along.
-    handler.reconcile(&mut previously_playable).await;
+    handler.registry.lock().await.load(&objects);
 
     spawn_known_property_watchers(handler, &mut spawned, &tx).await;
 
+    // The daemon may come up after this plugin; what BlueZ reports meanwhile
+    // waits in the streams.
+    let mut registrations = handler.registrations.subscribe();
+    registrations.wait_for(|count| *count > 0).await?;
+    registrations.mark_unchanged();
+    let mut previously_playable = handler.announce_all(&objects).await;
+
     loop {
         tokio::select! {
+            _ = bluez_changes.next() => break,
+            changed = registrations.changed() => {
+                changed?;
+                // Status and track are not kept here, so read them again.
+                let objects = om.get_managed_objects().await?;
+                previously_playable = handler.announce_all(&objects).await;
+            }
             signal = added.next() => {
                 let Some(signal) = signal else { break };
                 let args = signal.args()?;
