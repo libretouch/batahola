@@ -1240,12 +1240,12 @@ impl<L: PluginLink> DaemonState<L> {
         Ok(())
     }
 
-    /// Begin fading `source` out. A no-op if it was never attached — the
-    /// plugin may not have announced a node before losing the path.
+    /// Begin fading `source` out. One that was never attached — its node is
+    /// not there yet, or it is still connecting — has nothing to fade, but its
+    /// plugin still has to hear that it lost the path: it would otherwise go
+    /// on as if it held it, and never ask for it again.
     async fn begin_stop(&self, source: &SourceId, now: Instant, pause: bool) {
-        let Some(handle) = ({ self.streams.lock().await.remove(source) }) else {
-            return;
-        };
+        let handle = { self.streams.lock().await.remove(source) };
         let Some(plugin) = ({
             self.registry
                 .lock()
@@ -1253,6 +1253,10 @@ impl<L: PluginLink> DaemonState<L> {
                 .source(source)
                 .map(|e| e.plugin.clone())
         }) else {
+            return;
+        };
+        let Some(handle) = handle else {
+            self.release_plugin(&plugin, source, pause).await;
             return;
         };
         let duration = { self.registry.lock().await.crossfade(source) };
@@ -1363,19 +1367,8 @@ impl<L: PluginLink> DaemonState<L> {
     /// Tell the plugin to release the path, then unlink the node. Called once
     /// a fade-out finishes, with no lock held across the plugin call.
     async fn run_completion(&self, completion: FadeOutCompletion) {
-        if completion.pause {
-            let result = self
-                .link
-                .pause(&completion.plugin, &completion.source)
-                .await;
-            log_link_error(result, "pause", &completion.source);
-        }
-
-        let result = self
-            .link
-            .deactivate(&completion.plugin, &completion.source)
+        self.release_plugin(&completion.plugin, &completion.source, completion.pause)
             .await;
-        log_link_error(result, "deactivate", &completion.source);
 
         {
             let mut backend = self.backend.lock().await;
@@ -1386,6 +1379,15 @@ impl<L: PluginLink> DaemonState<L> {
 
         self.completions_in_flight.fetch_sub(1, Ordering::SeqCst);
         self.settled.notify_waiters();
+    }
+
+    async fn release_plugin(&self, plugin: &PluginId, source: &SourceId, pause: bool) {
+        if pause {
+            let result = self.link.pause(plugin, source).await;
+            log_link_error(result, "pause", source);
+        }
+        let result = self.link.deactivate(plugin, source).await;
+        log_link_error(result, "deactivate", source);
     }
 
     /// Refresh `published.active_source` from the registry, since routing
@@ -2117,6 +2119,18 @@ mod tests {
             "switching sources must not pause the one being replaced: {events:?}"
         );
         assert!(events.contains(&Event::Deactivate(
+            PluginId::new("cast"),
+            SourceId::new("cast0")
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_displaced_source_without_a_node_is_released_too() {
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.state.activate_source("bt0").await.unwrap();
+
+        assert!(harness.link.events().contains(&Event::Deactivate(
             PluginId::new("cast"),
             SourceId::new("cast0")
         )));
