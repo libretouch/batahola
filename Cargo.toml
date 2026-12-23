@@ -63,7 +63,26 @@ missing_errors_doc = "allow"
 doc_markdown = "allow"
 
 [profile.release]
-lto = "thin"
+# Size matters more than speed: program code competes with everything else for
+# little memory.
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Except what works on every sample.
+[profile.release.package.symphonia-core]
+opt-level = 3
+
+[profile.release.package.symphonia-codec-vorbis]
+opt-level = 3
+
+[profile.release.package.symphonia-codec-aac]
+opt-level = 3
+
+[profile.release.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.release.package.symphonia-bundle-flac]
+opt-level = 3
