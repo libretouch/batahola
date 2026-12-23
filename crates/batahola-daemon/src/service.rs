@@ -64,6 +64,7 @@ fn to_link_error(err: zbus::Error) -> LinkError {
     let (kind, message) = match Fdo::from(err) {
         Fdo::InvalidArgs(detail) => (LinkErrorKind::Invalid, detail),
         Fdo::UnknownObject(detail) => (LinkErrorKind::NotFound, detail),
+        Fdo::Failed(detail) | Fdo::NotSupported(detail) => (LinkErrorKind::Failed, detail),
         _ => (LinkErrorKind::Failed, message),
     };
     LinkError { kind, message }
