@@ -366,6 +366,8 @@ pub struct DaemonState<L: PluginLink> {
     bass_store: Option<BassStore>,
     /// See `VolumeConfig::render_source_volume`.
     render_source_volume: bool,
+    /// See `RoutingConfig::overlap`.
+    overlap: bool,
     link: L,
     /// Ramp shape for every transition. Configurable per plugin only in
     /// duration, never in curve — see `DaemonConfig::crossfade_for`.
@@ -398,6 +400,7 @@ impl<L: PluginLink> DaemonState<L> {
             bass: Mutex::new(bass::BASS_MAX),
             bass_store: None,
             render_source_volume: false,
+            overlap: true,
             link,
             curve,
         }
@@ -433,6 +436,13 @@ impl<L: PluginLink> DaemonState<L> {
     #[must_use]
     pub fn with_source_volume_rendered(mut self, render: bool) -> Self {
         self.render_source_volume = render;
+        self
+    }
+
+    /// See `RoutingConfig::overlap`.
+    #[must_use]
+    pub fn with_overlap(mut self, overlap: bool) -> Self {
+        self.overlap = overlap;
         self
     }
 
@@ -1264,21 +1274,24 @@ impl<L: PluginLink> DaemonState<L> {
     /// plugin still has to hear that it lost the path: it would otherwise go
     /// on as if it held it, and never ask for it again.
     async fn begin_stop(&self, source: &SourceId, now: Instant, pause: bool) {
-        let handle = { self.streams.lock().await.remove(source) };
-        let Some(plugin) = ({
-            self.registry
-                .lock()
-                .await
+        let entry = {
+            let registry = self.registry.lock().await;
+            registry
                 .source(source)
-                .map(|e| e.plugin.clone())
-        }) else {
+                .map(|entry| (entry.plugin.clone(), registry.crossfade(source)))
+        };
+        // The driver stays locked from here until the ramp is in it, so
+        // `is_handing_over` never finds the source in neither place.
+        let mut fade = self.fade.lock().await;
+        let handle = { self.streams.lock().await.remove(source) };
+        let Some((plugin, duration)) = entry else {
             return;
         };
         let Some(handle) = handle else {
+            drop(fade);
             self.release_plugin(&plugin, source, pause).await;
             return;
         };
-        let duration = { self.registry.lock().await.crossfade(source) };
 
         let config = CrossfadeConfig {
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
@@ -1292,7 +1305,6 @@ impl<L: PluginLink> DaemonState<L> {
         };
 
         let immediate = {
-            let mut fade = self.fade.lock().await;
             let mut backend = self.backend.lock().await;
             let immediate = fade.fade_out(handle.node, config, now, completion, &mut **backend);
             if immediate.is_some() {
@@ -1303,9 +1315,25 @@ impl<L: PluginLink> DaemonState<L> {
             self.fade_wake.notify_one();
             immediate
         };
+        drop(fade);
         if let Some(completion) = immediate {
             self.run_completion(completion).await;
         }
+    }
+
+    /// Whether a source other than `source`, at `node`, still holds the path
+    /// it has lost.
+    async fn is_handing_over(&self, source: &SourceId, node: NodeId) -> bool {
+        let audible = { self.registry.lock().await.audible() };
+        let fade = self.fade.lock().await;
+        fade.is_another_fading_out(node)
+            || self.completions_in_flight.load(Ordering::SeqCst) > 0
+            || self
+                .streams
+                .lock()
+                .await
+                .keys()
+                .any(|other| other != source && !audible.contains(other))
     }
 
     /// Attach a newly-announced node and start its fade-in.
@@ -1345,6 +1373,12 @@ impl<L: PluginLink> DaemonState<L> {
             // the graph with nothing tracking them.
             Some(_) => self.detach_now(source).await,
             None => {}
+        }
+
+        if !self.overlap && self.is_handing_over(source, node).await {
+            // Not attached yet, so `poll_node_matches` comes back to it.
+            tracing::debug!(%source, "waiting for the source before it to fade out");
+            return;
         }
 
         let handle = {
@@ -2628,6 +2662,51 @@ mod tests {
                 SourceId::new("cast0")
             )),
             "deactivate must wait for the fade-out to finish: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_overlap_a_source_waits_until_the_one_before_it_is_gone() {
+        let mut h = Harness::new();
+        h.state = h.state.with_overlap(false);
+        h.state.activate_source("cast0").await.unwrap();
+        h.announce("cast", "cast0", 1).await;
+        let attached = |h: &Harness| h.attaches.lock().unwrap().clone();
+        assert_eq!(attached(&h), [NodeId(1)]);
+
+        h.state.activate_source("bt0").await.unwrap();
+        h.announce("bluetooth", "bt0", 2).await;
+        h.state.poll_node_matches().await;
+        assert_eq!(attached(&h), [NodeId(1)], "cast0 is still fading out");
+
+        h.state
+            .tick_fades_at(Instant::now() + Duration::from_mins(1))
+            .await;
+        h.state.poll_node_matches().await;
+        assert_eq!(attached(&h), [NodeId(1), NodeId(2)]);
+    }
+
+    #[tokio::test]
+    async fn without_overlap_a_source_chosen_again_does_not_wait_for_itself() {
+        let mut h = Harness::new();
+        h.state = h.state.with_overlap(false);
+        h.state.activate_source("cast0").await.unwrap();
+        h.announce("cast", "cast0", 1).await;
+        h.state.activate_source("bt0").await.unwrap();
+        h.announce("bluetooth", "bt0", 2).await;
+
+        h.state.activate_source("cast0").await.unwrap();
+        h.state.poll_node_matches().await;
+        h.link.events.lock().unwrap().clear();
+        h.state
+            .tick_fades_at(Instant::now() + Duration::from_mins(1))
+            .await;
+
+        assert_eq!(*h.attaches.lock().unwrap(), [NodeId(1), NodeId(1)]);
+        assert!(
+            h.link.events().is_empty(),
+            "the fade-out must not take the path from it: {:?}",
+            h.link.events()
         );
     }
 

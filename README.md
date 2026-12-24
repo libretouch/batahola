@@ -99,6 +99,7 @@ per plugin.
 ```toml
 [routing]
 policy = "last-wins"        # or "priority", to make a source hard to displace
+overlap = true              # false: fade out first, then in, for slow devices
 
 [routing.crossfade]
 duration_ms = 500

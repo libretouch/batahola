@@ -88,6 +88,11 @@ user_choice_bonus = 100
 # Explicit activation from a control surface is never refused regardless.
 allow_preemption = true
 
+# Whether a source fades in while the one it replaces fades out. Both are
+# decoded, converted and mixed meanwhile; set false on a device that cannot keep
+# up with two, and the new one waits until the old one is gone.
+overlap = true
+
 # Every change of source is a gain ramp rather than a cut, because cutting
 # clicks, and on a speaker that sounds like a fault.
 [routing.crossfade]

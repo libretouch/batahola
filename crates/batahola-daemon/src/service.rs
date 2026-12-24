@@ -882,7 +882,8 @@ pub(crate) async fn serve(
     tracing::info!(volume = startup.get(), "starting volume");
     let mut daemon = DaemonState::new(registry, backend, link, config.routing.crossfade.curve)
         .with_startup_volume(startup)
-        .with_source_volume_rendered(config.volume.render_source_volume);
+        .with_source_volume_rendered(config.volume.render_source_volume)
+        .with_overlap(config.routing.overlap);
     if let Some(store) = store {
         daemon = daemon.with_volume_store(store);
     }
