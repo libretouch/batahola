@@ -12,7 +12,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -57,6 +57,39 @@ fn unsupported(source: &SourceId, capability: &'static str) -> CoreError {
     }
 }
 
+/// How long after a failed attempt a phone may still be given the volume.
+const VOLUME_OWED: Duration = Duration::from_secs(10);
+
+/// A volume the phone could not be given yet.
+///
+/// The audio is there before the remote control connection that carries the
+/// volume. By the time that is up, the phone announces its own volume, which
+/// would become the speaker's. Its announcement is the moment to give it the
+/// volume it should have had.
+#[derive(Debug)]
+struct OwedVolume {
+    transport: String,
+    volume: u16,
+    since: Instant,
+}
+
+impl OwedVolume {
+    /// What to answer to `reported` on `transport`, if this is still owed.
+    ///
+    /// `BlueZ` reports the volume it was given even if the phone never got it,
+    /// so the same value says nothing about the phone.
+    fn answer(
+        owed: &mut Option<Self>,
+        transport: &str,
+        reported: u16,
+        now: Instant,
+    ) -> Option<u16> {
+        owed.take_if(|owed| now.duration_since(owed.since) >= VOLUME_OWED);
+        owed.take_if(|owed| owed.transport == transport && owed.volume != reported)
+            .map(|owed| owed.volume)
+    }
+}
+
 /// Which newly announced devices ask for the audio path.
 #[derive(Debug, Clone, Copy)]
 enum Claim {
@@ -88,6 +121,8 @@ pub struct BluetoothHandler {
     registrations: Arc<watch_channel::Sender<u64>>,
     /// The device this plugin is connecting to because its source was chosen.
     connecting: Arc<Mutex<Option<String>>>,
+    /// The volume the phone is still to be given.
+    owed_volume: Arc<Mutex<Option<OwedVolume>>>,
 }
 
 impl BluetoothHandler {
@@ -100,6 +135,7 @@ impl BluetoothHandler {
             settings,
             registry: Arc::new(Mutex::new(registry)),
             connecting: Arc::new(Mutex::new(None)),
+            owed_volume: Arc::new(Mutex::new(None)),
             transports: Arc::new(Mutex::new(HashMap::new())),
             registrations: Arc::new(watch_channel::Sender::new(0)),
         }
@@ -155,6 +191,13 @@ impl BluetoothHandler {
             .await
             .insert(path.to_owned(), proxy.clone());
         Ok(proxy)
+    }
+
+    async fn write_volume(&self, transport: &str, volume: u16) -> zbus::Result<()> {
+        self.transport_proxy(transport)
+            .await?
+            .set_volume(volume)
+            .await
     }
 
     /// Ask the daemon to give this source the audio path. The daemon owns the
@@ -445,6 +488,19 @@ impl BluetoothHandler {
             .and_then(|value| u16::try_from(value).ok())
             && self.connecting.lock().await.is_none()
         {
+            let owed = OwedVolume::answer(
+                &mut *self.owed_volume.lock().await,
+                transport_path,
+                volume,
+                Instant::now(),
+            );
+            if let Some(owed) = owed {
+                tracing::info!(%source, volume = owed, phone = volume, "giving the phone the volume");
+                match self.write_volume(transport_path, owed).await {
+                    Ok(()) => return,
+                    Err(err) => tracing::warn!(%err, %source, "the phone did not take the volume"),
+                }
+            }
             let volume =
                 f64::from(volume.min(ABSOLUTE_VOLUME_MAX)) / f64::from(ABSOLUTE_VOLUME_MAX);
             if let Err(err) = self.push.report_volume(&source, volume).await {
@@ -631,16 +687,19 @@ impl SourceHandler for BluetoothHandler {
             .transport_path_for_source(source)
             .await
             .ok_or_else(|| unsupported(source, "set_volume"))?;
-        let proxy = self
-            .transport_proxy(&path)
-            .await
-            .map_err(|_| unsupported(source, "set_volume"))?;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let absolute = (volume.get() * f32::from(ABSOLUTE_VOLUME_MAX)).round() as u16;
-        proxy
-            .set_volume(absolute)
+        // Before the attempt: the phone may announce its volume meanwhile.
+        *self.owed_volume.lock().await = Some(OwedVolume {
+            transport: path.clone(),
+            volume: absolute,
+            since: Instant::now(),
+        });
+        self.write_volume(&path, absolute)
             .await
-            .map_err(|_| unsupported(source, "set_volume"))
+            .map_err(|_| unsupported(source, "set_volume"))?;
+        *self.owed_volume.lock().await = None;
+        Ok(())
     }
 
     async fn position(&self, source: &SourceId) -> CoreResult<Duration> {
@@ -891,4 +950,44 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRANSPORT: &str = "/org/bluez/hci0/dev_1/fd0";
+
+    fn owed(since: Instant) -> OwedVolume {
+        OwedVolume {
+            transport: TRANSPORT.to_owned(),
+            volume: 38,
+            since,
+        }
+    }
+
+    #[test]
+    fn the_phones_first_volume_is_answered_with_the_speakers_once() {
+        let now = Instant::now();
+        let mut volume = Some(owed(now));
+        // What BlueZ says after the failed attempt, then the phone itself.
+        assert_eq!(OwedVolume::answer(&mut volume, TRANSPORT, 38, now), None);
+        assert_eq!(
+            OwedVolume::answer(&mut volume, TRANSPORT, 90, now),
+            Some(38)
+        );
+        assert_eq!(OwedVolume::answer(&mut volume, TRANSPORT, 95, now), None);
+    }
+
+    #[test]
+    fn a_later_change_or_another_phone_is_left_alone() {
+        let now = Instant::now();
+        let mut volume = Some(owed(now));
+        assert_eq!(OwedVolume::answer(&mut volume, "/other", 90, now), None);
+        assert_eq!(
+            OwedVolume::answer(&mut volume, TRANSPORT, 90, now + VOLUME_OWED),
+            None
+        );
+        assert!(volume.is_none());
+    }
 }
