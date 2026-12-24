@@ -447,16 +447,7 @@ fn on_global(
                          software gain on the node, which a session manager may overwrite"
                     );
                 }
-                // The card is usually announced before its sink, and what it
-                // said about its routes was dropped, as it could have been any
-                // card. Without a route the volume is applied in software, on
-                // top of whatever the hardware control happens to be at.
-                if let Some(proxy) = state
-                    .sink_device_id
-                    .and_then(|id| state.device_proxies.get(&id))
-                {
-                    proxy.enum_params(0, Some(ParamType::Route), 0, u32::MAX);
-                }
+                ask_for_sink_routes(&state);
             }
             let is_filter = !state.filter_name.is_empty()
                 && state.filter_node_id.is_none()
@@ -537,6 +528,21 @@ fn on_global(
             }
         }
         _ => {}
+    }
+}
+
+/// Ask the sink's card for its routes, now that it is known which card that is.
+///
+/// The card is usually announced before its sink, and what it said about its
+/// routes was dropped, as it could have been any card. Without a route the
+/// volume is applied in software, on top of whatever the hardware control
+/// happens to be at.
+fn ask_for_sink_routes(state: &ThreadLocalState) {
+    if let Some(proxy) = state
+        .sink_device_id
+        .and_then(|id| state.device_proxies.get(&id))
+    {
+        proxy.enum_params(0, Some(ParamType::Route), 0, u32::MAX);
     }
 }
 
