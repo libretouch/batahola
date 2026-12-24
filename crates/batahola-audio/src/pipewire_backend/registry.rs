@@ -6,7 +6,7 @@
 //! [`crate::AudioBackend::resolve_node`]). Kept free of any PipeWire types
 //! so it can be exercised without a running server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A property bag, either reported by the registry or supplied as a match
 /// query.
@@ -19,6 +19,7 @@ pub struct NodeRegistry {
     nodes: BTreeMap<u32, PropertyMap>,
     pending: Vec<PropertyMap>,
     newly_matched: Vec<(PropertyMap, u32)>,
+    vanished: BTreeSet<u32>,
 }
 
 impl NodeRegistry {
@@ -59,7 +60,18 @@ impl NodeRegistry {
 
     /// Forget a node that left the registry.
     pub fn remove_node(&mut self, id: u32) {
-        self.nodes.remove(&id);
+        if self.nodes.remove(&id).is_some() {
+            self.vanished.insert(id);
+        }
+    }
+
+    /// Drain the ids of nodes that left, each with whether another node has
+    /// that id by now.
+    pub fn take_vanished(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.vanished)
+            .into_iter()
+            .map(|id| (id, self.nodes.contains_key(&id)))
+            .collect()
     }
 
     /// The properties last recorded for `id`, if it is still present.
@@ -112,6 +124,22 @@ pub fn find_matching_node(nodes: &BTreeMap<u32, PropertyMap>, query: &PropertyMa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_that_left_is_reported_even_if_its_id_is_in_use_again() {
+        let mut registry = NodeRegistry::new();
+        registry.add_node(5, props(&[("node.name", "phone")]));
+        registry.add_node(6, props(&[("node.name", "radio")]));
+        assert!(registry.take_vanished().is_empty());
+
+        registry.remove_node(5);
+        registry.remove_node(6);
+        registry.remove_node(7); // a port or a link, not a node
+        registry.add_node(5, props(&[("node.name", "phone")]));
+
+        assert_eq!(registry.take_vanished(), vec![(5, true), (6, false)]);
+        assert!(registry.take_vanished().is_empty());
+    }
 
     fn props(pairs: &[(&str, &str)]) -> PropertyMap {
         pairs

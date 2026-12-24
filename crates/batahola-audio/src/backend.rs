@@ -95,4 +95,13 @@ pub trait AudioBackend: Debug + Send {
     fn take_newly_matched(&self) -> Vec<(BTreeMap<String, String>, NodeId)> {
         Vec::new()
     }
+
+    /// Drain the nodes that have left the graph, with whatever was linked to
+    /// them.
+    ///
+    /// Meant to be polled. A node's id is free for another one afterwards, so
+    /// each comes with whether a node of that id is in the graph now.
+    fn take_vanished(&self) -> Vec<(NodeId, bool)> {
+        Vec::new()
+    }
 }

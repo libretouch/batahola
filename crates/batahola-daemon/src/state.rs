@@ -623,12 +623,52 @@ impl<L: PluginLink> DaemonState<L> {
         }
     }
 
+    /// Let go of nodes that have left the graph, and look for the ones that
+    /// took their place.
+    ///
+    /// A phone's node goes when it pauses and comes back when it plays, often
+    /// with the same id. Held on to, the new one would pass for attached and
+    /// stay silent.
+    async fn forget_vanished_nodes(&self) {
+        let vanished = { self.backend.lock().await.take_vanished() };
+        for (node, reused) in vanished {
+            let attached = {
+                let streams = self.streams.lock().await;
+                streams
+                    .iter()
+                    .find(|(_, handle)| handle.node == node)
+                    .map(|(source, _)| source.clone())
+            };
+            if let Some(source) = attached {
+                tracing::debug!(%source, node = node.0, "the attached node is gone");
+                self.detach_now(&source).await;
+            }
+
+            let Some(source) = ({ self.registry.lock().await.clear_node(node.0) }) else {
+                continue;
+            };
+            let query = { self.node_matches.lock().await.get(&source).cloned() };
+            let next = match query {
+                // Finding nothing leaves the query with the backend, for
+                // `take_newly_matched`.
+                Some(query) => self.backend.lock().await.resolve_node(&query),
+                // Its plugin has announced the node that has the id now.
+                None => reused.then_some(node),
+            };
+            if let Some(next) = next {
+                self.announce_node("", source.as_str(), next.0).await;
+            }
+        }
+    }
+
     /// Attach any registered match that has since found its node.
     ///
     /// Polled by the service tick. This is the path a phone connecting after
     /// its source was announced takes, and the reason `announce_node_match`
     /// finding nothing is not a failure.
     pub async fn poll_node_matches(&self) {
+        self.forget_vanished_nodes().await;
+
         let newly = { self.backend.lock().await.take_newly_matched() };
         for (query, node) in newly {
             // Map the query back to whichever source registered it.
@@ -1786,6 +1826,8 @@ mod tests {
         /// Node ids this fake graph "contains", by the properties that name
         /// them — stands in for the PipeWire registry.
         graph: FakeGraph,
+        /// Nodes taken out of the graph and not reported yet.
+        vanished: Arc<StdMutex<Vec<u32>>>,
         /// Queries that found nothing, awaiting a node appearing later.
         pending: Arc<StdMutex<Vec<BTreeMap<String, String>>>>,
         /// Number of upcoming attach calls that should fail, modelling a
@@ -1800,6 +1842,14 @@ mod tests {
     }
 
     impl AudioBackend for SpyBackend {
+        fn take_vanished(&self) -> Vec<(NodeId, bool)> {
+            let graph = self.graph.lock().unwrap();
+            std::mem::take(&mut *self.vanished.lock().unwrap())
+                .into_iter()
+                .map(|id| (NodeId(id), graph.iter().any(|(_, other)| *other == id)))
+                .collect()
+        }
+
         fn sink_rate(&self) -> batahola_core::SampleRate {
             self.inner.sink_rate()
         }
@@ -1910,6 +1960,8 @@ mod tests {
         master_volume: Arc<StdMutex<Volume>>,
         /// The fake PipeWire graph, so a test can make a node appear.
         graph: FakeGraph,
+        /// Nodes taken out of the graph and not reported yet.
+        vanished: Arc<StdMutex<Vec<u32>>>,
         attach_failures: Arc<StdMutex<usize>>,
         /// Nodes the backend was asked to attach, in order.
         attaches: Arc<StdMutex<Vec<NodeId>>>,
@@ -1973,10 +2025,12 @@ mod tests {
             let attach_failures = Arc::new(StdMutex::new(0));
             let attaches = Arc::new(StdMutex::new(Vec::new()));
             let filter_controls = Arc::new(StdMutex::new(Vec::new()));
+            let vanished: Arc<StdMutex<Vec<u32>>> = Arc::default();
             let backend: Box<dyn AudioBackend> = Box::new(SpyBackend {
                 inner: NullBackend::new(&SinkConfig::default()).unwrap(),
                 master_volume: master_volume.clone(),
                 graph: graph.clone(),
+                vanished: vanished.clone(),
                 pending: Arc::new(StdMutex::new(Vec::new())),
                 attach_failures: attach_failures.clone(),
                 attaches: attaches.clone(),
@@ -1992,6 +2046,7 @@ mod tests {
                 link,
                 master_volume,
                 graph,
+                vanished,
                 attach_failures,
                 attaches,
                 filter_controls,
@@ -2040,6 +2095,12 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
             self.graph.lock().unwrap().push((props, node_id));
+        }
+
+        /// Take a node out of the fake graph, as BlueZ does on pause.
+        fn remove_node(&self, node_id: u32) {
+            self.graph.lock().unwrap().retain(|(_, id)| *id != node_id);
+            self.vanished.lock().unwrap().push(node_id);
         }
 
         fn fail_next_attach(&self) {
@@ -2457,6 +2518,59 @@ mod tests {
         harness.state.poll_node_matches().await;
 
         assert_eq!(harness.node_of("bt0").await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_node_that_comes_back_with_the_same_id_is_attached_again() {
+        const PHONE: &[(&str, &str)] = &[("api.bluez5.address", "AA:BB:CC:DD:EE:FF")];
+        let harness = Harness::new();
+        let query: BTreeMap<String, String> = PHONE
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        harness.add_node(PHONE, 7);
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .announce_node_match("bluetooth", "bt0", query)
+            .await;
+        assert_eq!(harness.attaches(), vec![7]);
+
+        // Paused for a while.
+        harness.remove_node(7);
+        harness.state.poll_node_matches().await;
+        assert!(!harness.is_attached("bt0").await);
+        assert_eq!(harness.node_of("bt0").await, None);
+        harness.add_node(PHONE, 7);
+        harness.state.poll_node_matches().await;
+        assert!(harness.is_attached("bt0").await);
+        assert_eq!(harness.attaches(), vec![7, 7]);
+
+        // Back before anyone looked.
+        harness.remove_node(7);
+        harness.add_node(PHONE, 7);
+        harness.state.poll_node_matches().await;
+        harness.state.poll_node_matches().await;
+        assert!(harness.is_attached("bt0").await);
+        assert_eq!(harness.attaches(), vec![7, 7, 7]);
+    }
+
+    #[tokio::test]
+    async fn an_announced_node_is_forgotten_only_if_its_id_is_free() {
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.add_node(&[("node.name", "cast")], 3);
+        harness.announce("cast", "cast0", 3).await;
+
+        harness.remove_node(3);
+        harness.add_node(&[("node.name", "cast")], 3);
+        harness.state.poll_node_matches().await;
+        assert!(harness.is_attached("cast0").await);
+
+        harness.remove_node(3);
+        harness.state.poll_node_matches().await;
+        assert!(!harness.is_attached("cast0").await);
+        assert_eq!(harness.node_of("cast0").await, None);
     }
 
     #[tokio::test]

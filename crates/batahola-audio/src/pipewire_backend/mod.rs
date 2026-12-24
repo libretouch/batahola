@@ -288,6 +288,14 @@ impl AudioBackend for PipewireBackend {
             .collect()
     }
 
+    fn take_vanished(&self) -> Vec<(NodeId, bool)> {
+        lock_registry(&self.node_registry)
+            .take_vanished()
+            .into_iter()
+            .map(|(id, reused)| (NodeId(id), reused))
+            .collect()
+    }
+
     fn attach(&mut self, node: NodeId, format: StreamFormat) -> Result<StreamHandle> {
         let (reply, rx) = mpsc::channel();
         self.send(Command::Attach {

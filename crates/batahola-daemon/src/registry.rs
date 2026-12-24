@@ -192,6 +192,16 @@ impl Registry {
         }
     }
 
+    /// Forget node `node_id`, which is gone. Returns the source it was of.
+    pub fn clear_node(&mut self, node_id: u32) -> Option<SourceId> {
+        let (source, entry) = self
+            .sources
+            .iter_mut()
+            .find(|(_, entry)| entry.node_id == Some(node_id))?;
+        entry.node_id = None;
+        Some(source.clone())
+    }
+
     #[must_use]
     pub fn source(&self, id: &SourceId) -> Option<&RegisteredSource> {
         self.sources.get(id)
