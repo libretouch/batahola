@@ -275,7 +275,8 @@ pub trait Control {
     #[zbus(signal)]
     fn source_activated(&self, source_id: &str, cause: u8) -> zbus::Result<()>;
 
-    /// Emitted on every position update while playing.
+    /// Where playback is, for an item that has a length: when it starts,
+    /// stops or moves, and every few seconds while playing.
     ///
     /// Position is deliberately *not* a property: it changes continuously, and
     /// `PropertiesChanged` traffic at that rate is wasteful. Control surfaces

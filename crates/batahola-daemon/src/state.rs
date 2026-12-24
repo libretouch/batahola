@@ -18,7 +18,7 @@
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicUsize, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -65,6 +65,8 @@ pub trait PluginLink: std::fmt::Debug + Send + Sync {
         source: &SourceId,
         position_us: u64,
     ) -> Result<(), LinkError>;
+    /// Where playback is within the loaded item, in microseconds.
+    async fn position(&self, plugin: &PluginId, source: &SourceId) -> Result<u64, LinkError>;
     /// Load a specific item within a source. Used by presets, where a control
     /// surface names both the source and what to play from it.
     async fn load(
@@ -163,6 +165,10 @@ impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
         position_us: u64,
     ) -> Result<(), LinkError> {
         (**self).seek(plugin, source, position_us).await
+    }
+
+    async fn position(&self, plugin: &PluginId, source: &SourceId) -> Result<u64, LinkError> {
+        (**self).position(plugin, source).await
     }
 
     async fn load(
@@ -288,6 +294,9 @@ pub enum RegisterError {
     InvalidPluginId,
     ProtocolMismatch,
 }
+
+/// How long a source may take to say where it is.
+const POSITION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// State published on `Control1`, kept separately from [`Registry`] because it
 /// mixes things the registry does not track (volume, mute, metadata) with a
@@ -1063,6 +1072,25 @@ impl<L: PluginLink> DaemonState<L> {
         }
     }
 
+    /// Where the active source is within what it plays, in microseconds.
+    /// `None` if there is nothing with a length, or the plugin does not say.
+    pub async fn position(&self) -> Option<u64> {
+        self.published.lock().await.metadata.duration?;
+        let (plugin, source) = self.active_plugin_and_source().await?;
+        let asked = self.link.position(&plugin, &source);
+        match tokio::time::timeout(POSITION_TIMEOUT, asked).await {
+            Ok(Ok(position_us)) => Some(position_us),
+            Ok(Err(err)) => {
+                tracing::debug!(%err, %source, "the source does not say its position");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(%source, "no answer about the position");
+                None
+            }
+        }
+    }
+
     #[must_use]
     pub async fn volume(&self) -> f64 {
         f64::from(self.published.lock().await.volume.get())
@@ -1627,6 +1655,8 @@ mod tests {
         refuse_volume: std::sync::atomic::AtomicBool,
         /// Make `activate` fail, standing in for a radio without a station.
         refuse_activation: std::sync::atomic::AtomicBool,
+        /// What every source answers when asked for its position.
+        position: StdMutex<Option<u64>>,
     }
 
     impl FakeLink {
@@ -1695,6 +1725,11 @@ mod tests {
         ) -> Result<(), LinkError> {
             self.push(Event::Seek(plugin.clone(), source.clone(), position_us));
             Ok(())
+        }
+
+        async fn position(&self, _: &PluginId, _: &SourceId) -> Result<u64, LinkError> {
+            let position = *self.position.lock().unwrap();
+            position.ok_or_else(|| LinkError::failed("no position"))
         }
 
         async fn load(
@@ -2518,6 +2553,28 @@ mod tests {
         harness.state.poll_node_matches().await;
 
         assert_eq!(harness.node_of("bt0").await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn only_something_with_a_length_has_a_position() {
+        let h = Harness::new();
+        *h.link.position.lock().unwrap() = Some(42_000_000);
+        assert_eq!(h.state.position().await, None, "nothing is active");
+
+        h.state.activate_source("bt0").await.unwrap();
+        let live = TrackMetadata::default();
+        h.state.report_metadata("bt0", live.clone()).await;
+        assert_eq!(h.state.position().await, None, "a stream");
+
+        let track = TrackMetadata {
+            duration: Some(Duration::from_mins(3)),
+            ..live
+        };
+        h.state.report_metadata("bt0", track).await;
+        assert_eq!(h.state.position().await, Some(42_000_000));
+
+        *h.link.position.lock().unwrap() = None;
+        assert_eq!(h.state.position().await, None, "the plugin does not know");
     }
 
     #[tokio::test]
