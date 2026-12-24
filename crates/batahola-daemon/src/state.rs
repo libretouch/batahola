@@ -35,6 +35,7 @@ use batahola_ipc::{
 };
 use tokio::sync::{Mutex, Notify};
 
+use crate::bass::{self, BassStore};
 use crate::volume_store::VolumeStore;
 use crate::{
     fade::{FadeDriver, FadeOutCompletion},
@@ -90,6 +91,28 @@ pub trait PluginLink: std::fmt::Debug + Send + Sync {
         query: &str,
         limit: u32,
     ) -> Result<Vec<TrackMetadata>, LinkError>;
+    async fn add_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item: &TrackMetadata,
+    ) -> Result<String, LinkError>;
+    async fn update_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+        changes: &TrackMetadata,
+    ) -> Result<(), LinkError>;
+    async fn remove_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+    ) -> Result<(), LinkError>;
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -170,6 +193,39 @@ impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
         (**self).search(plugin, source, query, limit).await
     }
 
+    async fn add_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item: &TrackMetadata,
+    ) -> Result<String, LinkError> {
+        (**self).add_item(plugin, source, path, item).await
+    }
+
+    async fn update_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+        changes: &TrackMetadata,
+    ) -> Result<(), LinkError> {
+        (**self)
+            .update_item(plugin, source, path, item_id, changes)
+            .await
+    }
+
+    async fn remove_item(
+        &self,
+        plugin: &PluginId,
+        source: &SourceId,
+        path: &str,
+        item_id: &str,
+    ) -> Result<(), LinkError> {
+        (**self).remove_item(plugin, source, path, item_id).await
+    }
+
     async fn set_volume(
         &self,
         plugin: &PluginId,
@@ -183,8 +239,31 @@ impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
 /// A failed call into a plugin. Always logged and swallowed — a plugin that
 /// does not answer must not wedge the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct LinkError(pub String);
+#[error("{message}")]
+pub struct LinkError {
+    pub kind: LinkErrorKind,
+    pub message: String,
+}
+
+/// What a control surface can act on; everything else is only a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkErrorKind {
+    /// The plugin rejected the request's content.
+    Invalid,
+    /// The plugin knows no such item or path.
+    NotFound,
+    Failed,
+}
+
+#[cfg(test)]
+impl LinkError {
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            kind: LinkErrorKind::Failed,
+            message: message.into(),
+        }
+    }
+}
 
 /// Why a catalogue query failed.
 ///
@@ -263,6 +342,8 @@ pub struct DaemonState<L: PluginLink> {
     /// the source that asked for it. See [`Self::poll_node_matches`].
     node_matches: Mutex<BTreeMap<SourceId, BTreeMap<String, String>>>,
     published: Mutex<Published>,
+    /// The last metadata of every source, active or not.
+    reported_metadata: Mutex<BTreeMap<SourceId, TrackMetadata>>,
     /// Whether the audio path has been released for device standby.
     ///
     /// A control daemon owns the device's power state; this is only the audio
@@ -278,6 +359,11 @@ pub struct DaemonState<L: PluginLink> {
     master: Mutex<Volume>,
     /// Where `master` survives restarts; `None` keeps it in memory only.
     volume_store: Option<VolumeStore>,
+    /// The bass setting (see [`bass`]). Held across a whole change, so two
+    /// changes glide one after the other instead of interleaving.
+    bass: Mutex<i32>,
+    /// Where `bass` survives restarts; `None` keeps it in memory only.
+    bass_store: Option<BassStore>,
     /// See `VolumeConfig::render_source_volume`.
     render_source_volume: bool,
     link: L,
@@ -303,11 +389,14 @@ impl<L: PluginLink> DaemonState<L> {
             settled: Notify::new(),
             streams: Mutex::new(BTreeMap::new()),
             node_matches: Mutex::new(BTreeMap::new()),
+            reported_metadata: Mutex::new(BTreeMap::new()),
             published: Mutex::new(Published::default()),
             suspended: Mutex::new(false),
             resume_source: Mutex::new(None),
             master: Mutex::new(Volume::default()),
             volume_store: None,
+            bass: Mutex::new(bass::BASS_MAX),
+            bass_store: None,
             render_source_volume: false,
             link,
             curve,
@@ -319,6 +408,16 @@ impl<L: PluginLink> DaemonState<L> {
     #[must_use]
     pub fn with_volume_store(mut self, store: VolumeStore) -> Self {
         self.volume_store = Some(store);
+        self
+    }
+
+    /// Keep the bass setting in `store`, starting from what it holds.
+    #[must_use]
+    pub fn with_bass_store(mut self, store: BassStore) -> Self {
+        if let Some(level) = store.load() {
+            *self.bass.get_mut() = level;
+        }
+        self.bass_store = Some(store);
         self
     }
 
@@ -342,6 +441,49 @@ impl<L: PluginLink> DaemonState<L> {
     pub async fn apply_master_volume(&self) {
         let effective = self.published.lock().await.effective_volume();
         self.set_backend_master(effective).await;
+    }
+
+    /// Apply the bass setting once at startup.
+    pub async fn apply_bass(&self) {
+        let level = *self.bass.lock().await;
+        self.set_backend_bass(bass::weight(level)).await;
+    }
+
+    #[must_use]
+    pub async fn bass(&self) -> i32 {
+        *self.bass.lock().await
+    }
+
+    /// Change the bass setting (clamped into range), gliding there in a few
+    /// short steps, and keep it.
+    pub async fn set_bass(&self, level: i32) {
+        let level = bass::clamp(level);
+        let mut current = self.bass.lock().await;
+        if *current == level {
+            return;
+        }
+        let from = bass::weight(*current);
+        *current = level;
+        if let Some(store) = &self.bass_store
+            && let Err(err) = store.save(level)
+        {
+            tracing::warn!(%err, "failed to save the bass setting");
+        }
+        let steps = bass::ramp(from, bass::weight(level));
+        let last = steps.len() - 1;
+        for (i, weight) in steps.into_iter().enumerate() {
+            self.set_backend_bass(weight).await;
+            if i < last {
+                tokio::time::sleep(bass::RAMP_STEP).await;
+            }
+        }
+    }
+
+    async fn set_backend_bass(&self, weight: f32) {
+        let mut backend = self.backend.lock().await;
+        if let Err(err) = backend.set_filter_controls(&bass::controls(weight)) {
+            tracing::warn!(%err, "failed to set the bass filter");
+        }
     }
 
     /// The sink rate quoted to a newly registering plugin.
@@ -537,6 +679,13 @@ impl<L: PluginLink> DaemonState<L> {
     /// source (in which case `Control1.Metadata` changed).
     pub async fn report_metadata(&self, source_id: &str, metadata: TrackMetadata) -> bool {
         let source = SourceId::new(source_id);
+        // Kept first, then checked: a source that starts by itself describes
+        // its track before it asks for the path, and gets it published once
+        // it holds it.
+        self.reported_metadata
+            .lock()
+            .await
+            .insert(source.clone(), metadata.clone());
         let is_active = { self.registry.lock().await.active() == Some(&source) };
         if is_active {
             self.published.lock().await.metadata = metadata;
@@ -549,6 +698,9 @@ impl<L: PluginLink> DaemonState<L> {
     /// ignored, per the interface contract.
     pub async fn report_status(&self, source_id: &str, status: PlaybackStatus) -> bool {
         let source = SourceId::new(source_id);
+        if status == PlaybackStatus::Stopped {
+            self.reported_metadata.lock().await.remove(&source);
+        }
         let applies = {
             let registry = self.registry.lock().await;
             registry.active() == Some(&source)
@@ -637,28 +789,17 @@ impl<L: PluginLink> DaemonState<L> {
         was_suspended
     }
 
-    /// Activate a source and load a specific item within it — how a preset is
-    /// invoked.
+    /// Load a specific item of a source: the second half of
+    /// `Control1.ActivateSourceItem`, after [`Self::activate_source`].
     ///
-    /// The item id is opaque to the daemon and passed straight to the plugin.
-    /// Loading happens after activation, so the source owns the audio path by
-    /// the time it is told what to play.
-    pub async fn activate_source_item(&self, source_id: &str, item_id: &str) -> Result<(), Denial> {
-        self.activate_source(source_id).await?;
-
-        let source = SourceId::new(source_id);
-        let plugin = {
-            self.registry
-                .lock()
-                .await
-                .source(&source)
-                .map(|entry| entry.plugin.clone())
-        };
-        if let Some(plugin) = plugin {
-            let result = self.link.load(&plugin, &source, item_id).await;
-            log_link_error(result, "load", &source);
-        }
-        Ok(())
+    /// Its failure is reported, unlike a transport command's: whoever picked
+    /// the item is waiting for it, and only the plugin knows why it cannot
+    /// play.
+    pub async fn load_item(&self, source_id: &str, item_id: &str) -> Result<(), CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        let result = self.link.load(&plugin, &source, item_id).await;
+        log_link_error(result.clone(), "load", &source);
+        result.map_err(CatalogueError::Link)
     }
 
     /// Whether the audio path is currently released.
@@ -766,6 +907,50 @@ impl<L: PluginLink> DaemonState<L> {
         let (plugin, source) = self.owner_of(source_id).await?;
         self.link
             .search(&plugin, &source, query, limit)
+            .await
+            .map_err(CatalogueError::Link)
+    }
+
+    /// Add an item to one of a source's writable containers.
+    ///
+    /// Like browsing, the edits name their source, touch no routing state and
+    /// are not interpreted here: the plugin owns its lists.
+    pub async fn add_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item: &TrackMetadata,
+    ) -> Result<String, CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        self.link
+            .add_item(&plugin, &source, path, item)
+            .await
+            .map_err(CatalogueError::Link)
+    }
+
+    pub async fn update_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+        changes: &TrackMetadata,
+    ) -> Result<(), CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        self.link
+            .update_item(&plugin, &source, path, item_id, changes)
+            .await
+            .map_err(CatalogueError::Link)
+    }
+
+    pub async fn remove_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+    ) -> Result<(), CatalogueError> {
+        let (plugin, source) = self.owner_of(source_id).await?;
+        self.link
+            .remove_item(&plugin, &source, path, item_id)
             .await
             .map_err(CatalogueError::Link)
     }
@@ -1027,15 +1212,17 @@ impl<L: PluginLink> DaemonState<L> {
                 .source(&grant.source)
                 .map(|e| e.plugin.clone())
         };
+        let mut activated = true;
         if let Some(plugin) = plugin {
             if grant.changed {
                 let result = self
                     .link
                     .activate(&plugin, &grant.source, grant.cause)
                     .await;
+                activated = result.is_ok();
                 log_link_error(result, "activate", &grant.source);
             }
-            if grant.should_request_playback() {
+            if activated && grant.should_request_playback() {
                 let result = self.link.play(&plugin, &grant.source).await;
                 log_link_error(result, "play", &grant.source);
             }
@@ -1045,11 +1232,23 @@ impl<L: PluginLink> DaemonState<L> {
             {
                 let mut published = self.published.lock().await;
                 published.active_source = Some(grant.source.clone());
-                published.status = PlaybackStatus::Playing;
+                // A source that could not start -- a radio without a station --
+                // is selected, but not playing.
+                published.status = if activated {
+                    PlaybackStatus::Playing
+                } else {
+                    PlaybackStatus::Stopped
+                };
                 if grant.changed {
-                    // A newly-linked source has not reported metadata yet; stale
-                    // metadata from whatever it replaced must not linger.
-                    published.metadata = TrackMetadata::default();
+                    // What this source last said about itself, if anything:
+                    // metadata of whatever it replaced must not linger.
+                    published.metadata = self
+                        .reported_metadata
+                        .lock()
+                        .await
+                        .get(&grant.source)
+                        .cloned()
+                        .unwrap_or_default();
                 }
             }
             if grant.changed {
@@ -1060,12 +1259,12 @@ impl<L: PluginLink> DaemonState<L> {
         Ok(())
     }
 
-    /// Begin fading `source` out. A no-op if it was never attached — the
-    /// plugin may not have announced a node before losing the path.
+    /// Begin fading `source` out. One that was never attached — its node is
+    /// not there yet, or it is still connecting — has nothing to fade, but its
+    /// plugin still has to hear that it lost the path: it would otherwise go
+    /// on as if it held it, and never ask for it again.
     async fn begin_stop(&self, source: &SourceId, now: Instant, pause: bool) {
-        let Some(handle) = ({ self.streams.lock().await.remove(source) }) else {
-            return;
-        };
+        let handle = { self.streams.lock().await.remove(source) };
         let Some(plugin) = ({
             self.registry
                 .lock()
@@ -1073,6 +1272,10 @@ impl<L: PluginLink> DaemonState<L> {
                 .source(source)
                 .map(|e| e.plugin.clone())
         }) else {
+            return;
+        };
+        let Some(handle) = handle else {
+            self.release_plugin(&plugin, source, pause).await;
             return;
         };
         let duration = { self.registry.lock().await.crossfade(source) };
@@ -1183,19 +1386,8 @@ impl<L: PluginLink> DaemonState<L> {
     /// Tell the plugin to release the path, then unlink the node. Called once
     /// a fade-out finishes, with no lock held across the plugin call.
     async fn run_completion(&self, completion: FadeOutCompletion) {
-        if completion.pause {
-            let result = self
-                .link
-                .pause(&completion.plugin, &completion.source)
-                .await;
-            log_link_error(result, "pause", &completion.source);
-        }
-
-        let result = self
-            .link
-            .deactivate(&completion.plugin, &completion.source)
+        self.release_plugin(&completion.plugin, &completion.source, completion.pause)
             .await;
-        log_link_error(result, "deactivate", &completion.source);
 
         {
             let mut backend = self.backend.lock().await;
@@ -1208,11 +1400,27 @@ impl<L: PluginLink> DaemonState<L> {
         self.settled.notify_waiters();
     }
 
+    async fn release_plugin(&self, plugin: &PluginId, source: &SourceId, pause: bool) {
+        if pause {
+            let result = self.link.pause(plugin, source).await;
+            log_link_error(result, "pause", source);
+        }
+        let result = self.link.deactivate(plugin, source).await;
+        log_link_error(result, "deactivate", source);
+    }
+
     /// Refresh `published.active_source` from the registry, since routing
     /// operations that drop a source (a plugin vanishing, a refreshed source
     /// list) update `Registry` directly rather than going through a grant.
     async fn resync_active(&self) {
-        let now_active = { self.registry.lock().await.active().cloned() };
+        let now_active = {
+            let registry = self.registry.lock().await;
+            self.reported_metadata
+                .lock()
+                .await
+                .retain(|source, _| registry.source(source).is_some());
+            registry.active().cloned()
+        };
         let mut published = self.published.lock().await;
         if published.active_source != now_active {
             let is_none = now_active.is_none();
@@ -1328,6 +1536,7 @@ mod tests {
         Seek(PluginId, SourceId, u64),
         Load(PluginId, SourceId, String),
         Browse(PluginId, SourceId, String),
+        Edit(SourceId, String),
         Search(PluginId, SourceId, String, u32),
         SetVolume(PluginId, SourceId, f32),
     }
@@ -1342,6 +1551,8 @@ mod tests {
         /// Make `set_volume` fail, standing in for a phone without absolute
         /// volume or a transport that went away.
         refuse_volume: std::sync::atomic::AtomicBool,
+        /// Make `activate` fail, standing in for a radio without a station.
+        refuse_activation: std::sync::atomic::AtomicBool,
     }
 
     impl FakeLink {
@@ -1363,6 +1574,12 @@ mod tests {
             cause: ActivationCause,
         ) -> Result<(), LinkError> {
             self.push(Event::Activate(plugin.clone(), source.clone(), cause));
+            if self
+                .refuse_activation
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(LinkError::failed("nothing to play"));
+            }
             Ok(())
         }
 
@@ -1433,7 +1650,7 @@ mod tests {
             ));
             self.catalogue
                 .clone()
-                .ok_or_else(|| LinkError("browse is not supported".to_owned()))
+                .ok_or_else(|| LinkError::failed("browse is not supported"))
         }
 
         async fn search(
@@ -1451,7 +1668,53 @@ mod tests {
             ));
             self.catalogue
                 .clone()
-                .ok_or_else(|| LinkError("search is not supported".to_owned()))
+                .ok_or_else(|| LinkError::failed("search is not supported"))
+        }
+
+        async fn add_item(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            path: &str,
+            item: &TrackMetadata,
+        ) -> Result<String, LinkError> {
+            self.push(Event::Edit(
+                source.clone(),
+                format!("{plugin} add {path} {:?}", item.title),
+            ));
+            Ok("new".to_owned())
+        }
+
+        async fn update_item(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            path: &str,
+            item_id: &str,
+            changes: &TrackMetadata,
+        ) -> Result<(), LinkError> {
+            self.push(Event::Edit(
+                source.clone(),
+                format!("{plugin} update {path} {item_id} {:?}", changes.title),
+            ));
+            Ok(())
+        }
+
+        async fn remove_item(
+            &self,
+            plugin: &PluginId,
+            source: &SourceId,
+            path: &str,
+            item_id: &str,
+        ) -> Result<(), LinkError> {
+            self.push(Event::Edit(
+                source.clone(),
+                format!("{plugin} remove {path} {item_id}"),
+            ));
+            Err(LinkError {
+                kind: LinkErrorKind::NotFound,
+                message: "gone".to_owned(),
+            })
         }
 
         async fn set_volume(
@@ -1469,7 +1732,7 @@ mod tests {
                 .refuse_volume
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                return Err(LinkError("source does not support set_volume".into()));
+                return Err(LinkError::failed("source does not support set_volume"));
             }
             Ok(())
         }
@@ -1479,6 +1742,8 @@ mod tests {
     /// observable from outside the `Box<dyn AudioBackend>` the state holds.
     /// A fake PipeWire graph: node ids by the properties that name them.
     type FakeGraph = Arc<StdMutex<Vec<(BTreeMap<String, String>, u32)>>>;
+    /// Every set of filter controls sent, in order.
+    type FilterLog = Arc<StdMutex<Vec<Vec<(String, f32)>>>>;
 
     #[derive(Debug)]
     struct SpyBackend {
@@ -1496,6 +1761,8 @@ mod tests {
         /// tears down and rebuilds a node's links on each call, so a repeat
         /// here is a live graph reconfiguration, not a no-op.
         attaches: Arc<StdMutex<Vec<NodeId>>>,
+        /// Every set of filter controls the daemon sent, in order.
+        filter_controls: FilterLog,
     }
 
     impl AudioBackend for SpyBackend {
@@ -1567,6 +1834,11 @@ mod tests {
             self.inner.set_node_gain(node, gain)
         }
 
+        fn set_filter_controls(&mut self, controls: &[(String, f32)]) -> batahola_core::Result<()> {
+            self.filter_controls.lock().unwrap().push(controls.to_vec());
+            self.inner.set_filter_controls(controls)
+        }
+
         fn attached(&self) -> Vec<StreamHandle> {
             self.inner.attached()
         }
@@ -1607,6 +1879,8 @@ mod tests {
         attach_failures: Arc<StdMutex<usize>>,
         /// Nodes the backend was asked to attach, in order.
         attaches: Arc<StdMutex<Vec<NodeId>>>,
+        /// Filter controls the backend was sent, in order.
+        filter_controls: FilterLog,
     }
 
     impl Harness {
@@ -1664,6 +1938,7 @@ mod tests {
             let graph = Arc::new(StdMutex::new(Vec::new()));
             let attach_failures = Arc::new(StdMutex::new(0));
             let attaches = Arc::new(StdMutex::new(Vec::new()));
+            let filter_controls = Arc::new(StdMutex::new(Vec::new()));
             let backend: Box<dyn AudioBackend> = Box::new(SpyBackend {
                 inner: NullBackend::new(&SinkConfig::default()).unwrap(),
                 master_volume: master_volume.clone(),
@@ -1671,6 +1946,7 @@ mod tests {
                 pending: Arc::new(StdMutex::new(Vec::new())),
                 attach_failures: attach_failures.clone(),
                 attaches: attaches.clone(),
+                filter_controls: filter_controls.clone(),
             });
             let link = Arc::new(FakeLink {
                 catalogue,
@@ -1684,6 +1960,7 @@ mod tests {
                 graph,
                 attach_failures,
                 attaches,
+                filter_controls,
             }
         }
 
@@ -1874,6 +2151,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_displaced_source_without_a_node_is_released_too() {
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.state.activate_source("bt0").await.unwrap();
+
+        assert!(harness.link.events().contains(&Event::Deactivate(
+            PluginId::new("cast"),
+            SourceId::new("cast0")
+        )));
+    }
+
+    #[tokio::test]
     async fn settle_returns_at_once_when_nothing_is_fading() {
         let harness = Harness::new();
         tokio::time::timeout(Duration::from_millis(50), harness.state.settle())
@@ -1982,9 +2271,10 @@ mod tests {
         // How a preset resolves: the source must own the path before being
         // told what to play, or the load lands on an inactive source.
         let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
         harness
             .state
-            .activate_source_item("cast0", "cast:playlist:42")
+            .load_item("cast0", "cast:playlist:42")
             .await
             .unwrap();
 
@@ -2010,11 +2300,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_source_that_cannot_start_is_selected_but_not_playing() {
+        let harness = Harness::new();
+        harness
+            .link
+            .refuse_activation
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        harness.state.activate_source("bt0").await.unwrap();
+
+        assert_eq!(
+            harness.state.active_source().await,
+            Some(SourceId::new("bt0"))
+        );
+        assert_eq!(harness.state.status().await, PlaybackStatus::Stopped);
+
+        // An item of it can still be played, and the source says so.
+        harness.state.load_item("bt0", "x").await.unwrap();
+        harness
+            .state
+            .report_status("bt0", PlaybackStatus::Playing)
+            .await;
+        assert_eq!(harness.state.status().await, PlaybackStatus::Playing);
+    }
+
+    #[tokio::test]
     async fn an_unknown_source_item_is_refused_without_loading() {
         let harness = Harness::new();
         assert_eq!(
-            harness.state.activate_source_item("nope", "anything").await,
-            Err(Denial::UnknownSource)
+            harness.state.load_item("nope", "anything").await,
+            Err(CatalogueError::UnknownSource)
         );
         assert!(harness.link.events().is_empty());
     }
@@ -2748,6 +3062,26 @@ mod tests {
     // --- metadata and status --------------------------------------------
 
     #[tokio::test]
+    async fn metadata_reported_before_the_path_is_granted_is_published_with_it() {
+        let h = Harness::new();
+        h.state.activate_source("cast0").await.unwrap();
+        let track = TrackMetadata {
+            title: Some("Next".into()),
+            ..TrackMetadata::default()
+        };
+        assert!(!h.state.report_metadata("bt0", track.clone()).await);
+        assert!(h.state.request_activation("bt0").await);
+        assert_eq!(h.state.metadata().await, track);
+
+        // Not once it stopped.
+        h.state.activate_source("cast0").await.unwrap();
+        assert_eq!(h.state.metadata().await, TrackMetadata::default());
+        h.state.report_status("bt0", PlaybackStatus::Stopped).await;
+        assert!(h.state.request_activation("bt0").await);
+        assert_eq!(h.state.metadata().await, TrackMetadata::default());
+    }
+
+    #[tokio::test]
     async fn metadata_for_an_inactive_source_is_ignored() {
         let h = Harness::new();
         h.state.activate_source("bt0").await.unwrap();
@@ -2867,9 +3201,49 @@ mod tests {
         let h = Harness::with_catalogue(None);
         assert_eq!(
             h.state.browse("cast0", "").await,
-            Err(CatalogueError::Link(LinkError(
-                "browse is not supported".to_owned()
+            Err(CatalogueError::Link(LinkError::failed(
+                "browse is not supported"
             )))
+        );
+    }
+
+    #[tokio::test]
+    async fn edits_reach_the_owning_plugin_and_keep_its_kind_of_error() {
+        let h = Harness::new();
+        let item = station("rb:1", "Radio One");
+
+        assert_eq!(
+            h.state.add_item("cast0", "/my", &item).await.unwrap(),
+            "new"
+        );
+        h.state
+            .update_item("cast0", "/my", "new", &item)
+            .await
+            .unwrap();
+        let error = h.state.remove_item("cast0", "/my", "x").await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            CatalogueError::Link(LinkError {
+                kind: LinkErrorKind::NotFound,
+                ..
+            })
+        ));
+        assert!(matches!(
+            h.state.add_item("nope", "/my", &item).await,
+            Err(CatalogueError::UnknownSource)
+        ));
+        let edits = h
+            .link
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, Event::Edit(..)))
+            .count();
+        assert_eq!(edits, 3);
+        assert_eq!(
+            h.state.active_source().await,
+            None,
+            "editing activates nothing"
         );
     }
 
@@ -2886,5 +3260,24 @@ mod tests {
             "jazz".to_owned(),
             25
         )));
+    }
+
+    #[tokio::test]
+    async fn a_bass_change_glides_to_its_weight_and_is_clamped() {
+        let h = Harness::new();
+        assert_eq!(h.state.bass().await, 0);
+
+        h.state.set_bass(-20).await;
+        assert_eq!(h.state.bass().await, crate::bass::BASS_MIN);
+        let sent = h.filter_controls.lock().unwrap().clone();
+        assert_eq!(sent.len(), crate::bass::RAMP_STEPS as usize);
+        let last = &sent[sent.len() - 1];
+        assert_eq!(last[0].0, "bass:Gain 1");
+        assert!((last[0].1 - 0.05).abs() < 1e-6, "{last:?}");
+        assert!((last[1].1 - 0.95).abs() < 1e-6, "{last:?}");
+
+        // The same setting again changes nothing.
+        h.state.set_bass(-9).await;
+        assert_eq!(h.filter_controls.lock().unwrap().len(), sent.len());
     }
 }

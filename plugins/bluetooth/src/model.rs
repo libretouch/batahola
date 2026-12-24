@@ -7,6 +7,7 @@
 //! [`crate::handler`] are the thin layer that feeds real BlueZ data through
 //! this module.
 
+use crate::recent::Recent;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -108,6 +109,7 @@ pub struct DeviceState {
     pub alias: Option<String>,
     pub name: Option<String>,
     pub connected: bool,
+    pub paired: bool,
     pub uuids: Vec<String>,
 }
 
@@ -136,6 +138,9 @@ impl DeviceState {
         }
         if let Some(connected) = get_bool(props, "Connected") {
             self.connected = connected;
+        }
+        if let Some(paired) = get_bool(props, "Paired") {
+            self.paired = paired;
         }
         if let Some(uuids) = get_string_vec(props, "UUIDs") {
             self.uuids = uuids;
@@ -171,15 +176,16 @@ impl DeviceState {
             .unwrap_or_else(|| self.address.clone())
     }
 
-    /// The [`SourceDescriptor`] this device advertises while playable.
+    /// The [`SourceDescriptor`] this device advertises.
     #[must_use]
-    pub fn descriptor(&self) -> SourceDescriptor {
-        let capabilities = SourceCapabilities::PLAY
+    pub fn descriptor(&self, available: bool) -> SourceDescriptor {
+        let mut capabilities = SourceCapabilities::PLAY
             | SourceCapabilities::PAUSE
             | SourceCapabilities::NEXT
             | SourceCapabilities::PREVIOUS
             | SourceCapabilities::OWN_VOLUME
             | SourceCapabilities::REMOTE_DRIVEN;
+        capabilities.set(SourceCapabilities::DISCONNECTED, !available);
 
         let format = StreamFormat {
             rate: SampleRate::new(44_100).expect("44100 Hz is within the supported range"),
@@ -259,9 +265,62 @@ pub struct DeviceRegistry {
     /// AVRCP players, each with its last known `State`. Their writable
     /// `Volume` property is Bluetooth absolute volume.
     transports: HashMap<String, TransportState>,
+    recent: Recent,
+    /// How many devices to offer that are not connected.
+    recent_shown: usize,
 }
 
 impl DeviceRegistry {
+    #[must_use]
+    pub fn new(recent: Recent, recent_shown: usize) -> Self {
+        Self {
+            recent,
+            recent_shown,
+            ..Self::default()
+        }
+    }
+
+    /// Forget every object, for when BlueZ itself went away.
+    pub fn clear(&mut self) {
+        self.devices.clear();
+        self.players.clear();
+        self.transports.clear();
+    }
+
+    /// Note that the device at `path` is in use now.
+    pub fn touch(&mut self, path: &str) {
+        if let Some(device) = self.devices.get(path) {
+            self.recent.touch(&device.address);
+        }
+    }
+
+    /// Whether audio can come from the device right now.
+    #[must_use]
+    pub fn is_available(&self, path: &str) -> bool {
+        self.devices.get(path).is_some_and(DeviceState::is_playable)
+            && self.transport_for_device(path).is_some()
+    }
+
+    /// The devices to offer: every available one, then the most recently used
+    /// of the paired ones that are not here. A source is identified by its
+    /// name, so of two devices with the same name only the first counts.
+    fn offered(&self) -> Vec<(&str, &DeviceState, bool)> {
+        let mut known: Vec<_> = self
+            .devices
+            .iter()
+            .map(|(path, state)| (path.as_str(), state, self.is_available(path)))
+            .filter(|(_, state, available)| *available || (state.paired && state.is_a2dp_source()))
+            .collect();
+        known.sort_by_key(|(_, state, available)| {
+            (!available, self.recent.rank(&state.address), &state.address)
+        });
+        let mut names = HashSet::new();
+        known.retain(|(_, state, _)| names.insert(state.source_id()));
+        let available = known.iter().filter(|(.., available)| *available).count();
+        known.truncate(available + self.recent_shown);
+        known
+    }
+
     pub fn upsert_device(&mut self, path: impl Into<String>, state: DeviceState) {
         self.devices.insert(path.into(), state);
     }
@@ -310,6 +369,35 @@ impl DeviceRegistry {
     pub fn apply_transport_state(&mut self, path: &str, state: TransportState) -> bool {
         let previous = self.transports.insert(path.to_owned(), state);
         state.is_streaming() && !previous.is_some_and(TransportState::is_streaming)
+    }
+
+    /// Take in every object BlueZ has, in whatever order it lists them.
+    pub fn load(&mut self, objects: &zbus::fdo::ManagedObjects) {
+        for (path, interfaces) in objects {
+            for (interface, props) in interfaces {
+                match interface.as_str() {
+                    DEVICE_INTERFACE => {
+                        self.upsert_device(path.to_string(), DeviceState::from_properties(props));
+                    }
+                    "org.bluez.MediaPlayer1" => self.upsert_player(path.to_string()),
+                    "org.bluez.MediaTransport1" => {
+                        self.upsert_transport(path.to_string());
+                        if let Some(state) = get_string(props, "State") {
+                            self.apply_transport_state(path, TransportState::from_bluez(&state));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Whether the phone at `device_path` is sending audio.
+    #[must_use]
+    pub fn is_streaming(&self, device_path: &str) -> bool {
+        self.transport_for_device(device_path)
+            .and_then(|path| self.transports.get(path))
+            .is_some_and(|state| state.is_streaming())
     }
 
     pub fn remove_transport(&mut self, path: &str) {
@@ -379,10 +467,17 @@ impl DeviceRegistry {
     /// The device path advertising `source_id`, if any.
     #[must_use]
     pub fn device_path_for_source(&self, source_id: &SourceId) -> Option<&str> {
-        self.devices
-            .iter()
+        self.offered()
+            .into_iter()
+            .map(|(path, state, _)| (path, state))
+            // One that is not offered at the moment is still known.
+            .chain(
+                self.devices
+                    .iter()
+                    .map(|(path, state)| (path.as_str(), state)),
+            )
             .find(|(_, state)| state.source_id() == *source_id)
-            .map(|(path, _)| path.as_str())
+            .map(|(path, _)| path)
     }
 
     /// Object paths of every currently playable device — connected and
@@ -390,25 +485,28 @@ impl DeviceRegistry {
     #[must_use]
     pub fn playable_paths(&self) -> HashSet<String> {
         self.devices
-            .iter()
-            .filter(|(path, state)| {
-                state.is_playable() && self.transport_for_device(path).is_some()
-            })
-            .map(|(path, _)| path.clone())
+            .keys()
+            .filter(|path| self.is_available(path))
+            .cloned()
             .collect()
     }
 
-    /// The full source list to hand `PluginContext::update_sources`/
-    /// `DaemonPush::update_sources`: one descriptor per playable device.
+    /// The full source list to hand `DaemonPush::update_sources`.
     #[must_use]
     pub fn sources(&self) -> Vec<SourceDescriptor> {
-        self.devices
-            .iter()
-            .filter(|(path, state)| {
-                state.is_playable() && self.transport_for_device(path).is_some()
-            })
-            .map(|(_, state)| state)
-            .map(DeviceState::descriptor)
+        self.offered()
+            .into_iter()
+            .map(|(_, state, available)| state.descriptor(available))
+            .collect()
+    }
+
+    /// The list without the devices that are not here, and without `except`.
+    #[must_use]
+    pub fn sources_held(&self, except: Option<&str>) -> Vec<SourceDescriptor> {
+        self.offered()
+            .into_iter()
+            .filter(|(path, _, available)| *available && Some(*path) != except)
+            .map(|(_, state, _)| state.descriptor(true))
             .collect()
     }
 }
@@ -428,7 +526,7 @@ impl DeviceRegistry {
 /// property change — so player and transport deltas can never move the list.
 #[must_use]
 pub fn affects_source_list(interface: &str, changed: &PropMap) -> bool {
-    const RELEVANT: &[&str] = &["Connected", "UUIDs", "Name", "Alias"];
+    const RELEVANT: &[&str] = &["Connected", "Paired", "UUIDs", "Name", "Alias"];
     if interface != DEVICE_INTERFACE {
         return false;
     }
@@ -575,7 +673,7 @@ mod tests {
         let state = DeviceState::from_properties(&device_props());
         assert!(state.is_playable());
 
-        let descriptor = state.descriptor();
+        let descriptor = state.descriptor(true);
         let caps = descriptor.capabilities();
         assert!(caps.contains(SourceCapabilities::PLAY));
         assert!(caps.contains(SourceCapabilities::PAUSE));
@@ -595,7 +693,7 @@ mod tests {
         // minutes and then glitches once the drift accumulates — see
         // `ClockClass::RemoteClocked`'s own docs.
         let state = DeviceState::from_properties(&device_props());
-        let format = StreamFormat::try_from(state.descriptor().format).unwrap();
+        let format = StreamFormat::try_from(state.descriptor(true).format).unwrap();
         assert_eq!(format.clock, ClockClass::RemoteClocked);
     }
 
@@ -951,6 +1049,69 @@ mod tests {
         assert_eq!(
             registry.playable_paths(),
             HashSet::from([device_path.to_owned()])
+        );
+    }
+
+    fn paired(name: &str, address: &str) -> DeviceState {
+        DeviceState {
+            address: address.into(),
+            name: Some(name.into()),
+            paired: true,
+            uuids: vec![A2DP_SOURCE_UUID.into()],
+            ..DeviceState::default()
+        }
+    }
+
+    #[test]
+    fn the_latest_absent_devices_are_offered_after_the_connected_one() {
+        let mut registry = DeviceRegistry::new(Recent::default(), 2);
+        for name in ["a", "b", "c", "d"] {
+            registry.upsert_device(format!("/{name}"), paired(name, name));
+        }
+        for path in ["/a", "/d", "/c", "/b"] {
+            registry.touch(path);
+        }
+        registry.apply_device_properties("/a", &delta(&[("Connected", value(true))]));
+        registry.upsert_transport("/a/fd0");
+
+        let offered: Vec<_> = registry
+            .sources()
+            .into_iter()
+            .map(|source| {
+                let gone = source
+                    .capabilities()
+                    .contains(SourceCapabilities::DISCONNECTED);
+                (source.id, gone)
+            })
+            .collect();
+        assert_eq!(
+            offered,
+            [("a".into(), false), ("b".into(), true), ("c".into(), true)]
+        );
+        assert_eq!(registry.sources_held(None).len(), 1);
+        assert!(registry.sources_held(Some("/a")).is_empty());
+    }
+
+    #[test]
+    fn a_device_merely_seen_nearby_is_not_offered() {
+        let mut registry = DeviceRegistry::new(Recent::default(), 3);
+        let mut stranger = paired("stranger", "x");
+        stranger.paired = false;
+        registry.upsert_device("/x", stranger);
+        assert!(registry.sources().is_empty());
+    }
+
+    #[test]
+    fn of_two_devices_with_one_name_the_connected_one_is_meant() {
+        let mut registry = DeviceRegistry::new(Recent::default(), 3);
+        registry.upsert_device("/old", paired("phone", "1"));
+        registry.upsert_device("/new", paired("phone", "2"));
+        registry.apply_device_properties("/new", &delta(&[("Connected", value(true))]));
+        registry.upsert_transport("/new/fd0");
+        assert_eq!(registry.sources().len(), 1);
+        assert_eq!(
+            registry.device_path_for_source(&SourceId::new("phone")),
+            Some("/new")
         );
     }
 }

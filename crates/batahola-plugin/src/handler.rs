@@ -24,8 +24,14 @@ pub trait SourceHandler: std::fmt::Debug + Send + Sync {
     /// [`PluginContext::update_sources`](crate::PluginContext::update_sources).
     async fn sources(&self) -> Vec<SourceDescriptor>;
 
-    /// Called once, after registration succeeds, with the handle for calling
+    /// Called after every successful registration, with the handle for calling
     /// back into the daemon.
+    ///
+    /// The first call is at startup; another follows whenever the daemon was
+    /// restarted. A new daemon knows only what registration told it, so
+    /// anything announced since has to be announced again, while background
+    /// tasks from the first call are still running and must not be doubled.
+    /// An earlier context stays valid.
     ///
     /// This is how a plugin obtains a [`PluginContext`]. The other methods
     /// deliberately do not take one: almost everything a plugin needs to push
@@ -122,6 +128,37 @@ pub trait SourceHandler: std::fmt::Debug + Send + Sync {
         _limit: u32,
     ) -> Result<Vec<TrackMetadata>> {
         Err(unsupported(source, "search"))
+    }
+
+    /// Add an item to a writable container and return its id.
+    ///
+    /// Requires `SourceCapabilities::EDITABLE`. An `item` with an id copies
+    /// that item of this source; one without is described by its title and
+    /// url. The plugin validates and persists; the daemon only routes.
+    async fn add_item(
+        &self,
+        source: &SourceId,
+        _path: &str,
+        _item: &TrackMetadata,
+    ) -> Result<TrackId> {
+        Err(unsupported(source, "add_item"))
+    }
+
+    /// Change an item in a writable container; fields absent from `changes`
+    /// stay as they are.
+    async fn update_item(
+        &self,
+        source: &SourceId,
+        _path: &str,
+        _item: &TrackId,
+        _changes: &TrackMetadata,
+    ) -> Result<()> {
+        Err(unsupported(source, "update_item"))
+    }
+
+    /// Remove an item from a writable container.
+    async fn remove_item(&self, source: &SourceId, _path: &str, _item: &TrackId) -> Result<()> {
+        Err(unsupported(source, "remove_item"))
     }
 
     /// Apply volume at the source. Only called for sources advertising

@@ -133,41 +133,34 @@ parses.
 
 ## Status
 
-313 tests, clippy clean at pedantic level across every feature combination.
-
-**Working, unit-tested, not yet run on hardware:**
+Tested in CI, and in use on a SoundTouch 20 with the PipeWire backend:
 
 | Component | State |
 |---|---|
 | Domain model, wire protocol, resampling policy | complete |
 | Routing: last-wins, parallel sources, activation cause, priority mode | complete |
 | Crossfades, aux signal gate, configuration + drop-in merging | complete |
-| Daemon bus service (`Daemon1`/`Control1`) | complete; verified against a live session bus |
+| Daemon bus service (`Daemon1`/`Control1`) | complete; daemon and plugins may restart in any order |
+| Volume and bass | kept across restarts; bass needs the filter named by `sink.filter` |
 | PipeWire backend | node registry, per-channel linking, gain, match resolution |
-| Bluetooth A2DP plugin | discovery, AVRCP transport, metadata |
+| Bluetooth A2DP plugin | discovery, AVRCP transport, metadata, connecting to recent devices |
 | Aux plugin | selectable source + level-based activation |
-| HTTP streaming plugin | internet radio catalogue, HTTP fetch + decode, own PipeWire node |
-| HTTP control surface | REST + embedded web UI; verified with the daemon down |
+| HTTP streaming plugin | internet radio: online directory, own stations, HTTP fetch + decode, own PipeWire node |
+| HTTP control surface | REST + embedded web UI, without authentication; for development only |
 
-**Known gaps** — see [docs/plans/README.md](docs/plans/README.md) for the
-acceptance checklist that closes them:
+**Known gaps:**
 
 - The PipeWire backend *finds* an existing sink rather than *creating* one
-  from `sink_properties()`, so the 46800 Hz pinning
-  (`audio.allowed-rates` + `node.force-rate`) is not actually in force. It
-  warns on a rate mismatch instead. Set `sink.device` explicitly until this
+  from `sink_properties()`, so it does not pin
+  the rate itself: PipeWire's own configuration has to
+  (`default.clock.allowed-rates`). It warns on a rate mismatch. Set `sink.device` explicitly until this
   lands, or the first `Audio/Sink` in the graph wins.
-- No BlueZ, no phone, and no line-in ADC exist in the build environment, so
-  every device-facing path is compiled and linted but unexercised. The
-  PipeWire property key BlueZ uses (`api.bluez5.address`) is unconfirmed and
-  configurable for that reason.
+- No BlueZ, no phone, and no line-in ADC exist in the build environment, so CI
+  covers the logic of the plugins but not their devices. Those paths need a
+  test on hardware.
 - `Control1.Stop` forwards to the plugin but leaves the source selected and
   its node linked. That is deliberate — `Control1.Suspend` is the verb that
   releases the audio path so the sink can close for standby.
-- The HTTP streaming plugin's stations are the one shipped catalogue; it has
-  not been run against a real Icecast/Shoutcast stream, so the symphonia
-  probe-and-decode path is compiled and linted but unexercised, same caveat
-  as the device-facing plugins above.
 - The Bluetooth plugin predates `SourceHandler::started` and still uses a
   second bus connection for outbound calls. It works; collapsing it onto the
   hook is worthwhile cleanup.

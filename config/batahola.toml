@@ -18,6 +18,15 @@ rate_hz = 46800
 # right on a workstation and wrong on hardware.
 device = ""
 
+# PipeWire node name of a filter that sources link into instead of the sink,
+# e.g. a filter-chain in front of the speaker doing tone controls; its own
+# output must reach the sink (its `target.object`). Empty links sources
+# straight to the sink. The master volume stays on the sink's hardware route
+# either way. The Bass setting (Control1.Bass, `batahola bass`) drives a
+# filter-chain mixer named `bass`: "Gain 1" the dry signal, "Gain 2" a copy
+# through a fixed -12 dB low shelf.
+filter = ""
+
 # Refuse to renegotiate the sink rate. Leave this on when the codec runs at a
 # single rate: without it, the graph will happily follow a 44.1 kHz stream and
 # try to reconfigure the sink to a rate the hardware cannot produce.

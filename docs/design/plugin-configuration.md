@@ -103,12 +103,17 @@ file under `/etc` is the wrong default. Use systemd credentials
 (`LoadCredential=` / `ImportCredential=` in the plugin's unit), which keeps
 them out of the config tree and works cleanly with an image-based deployment.
 
-## User collections: the actual gap
+## User collections: writable browse paths
 
-Adding a station from the web UI, saving a preset, marking a favourite — none
-of these are expressible today.
+> **Implemented** since protocol 1.5, with two changes from the proposal
+> below. There is no `PathInfo`: `Browse` marks what can be changed with
+> `batahola:writable`, on a container for adding to it and on an item for
+> changing it, so a control surface needs no second call. The edits name their
+> source like `Browse` does, instead of acting on the active one. The source
+> capability is `EDITABLE`. The http-stream plugin is the first user: its
+> `/my` container holds saved stations, next to a read-only directory.
 
-### Preferred: writable browse paths
+### The proposal
 
 Rather than a parallel "settings" concept, extend the namespace that already
 exists. Browse paths name places; add verbs that write to the ones that allow
@@ -189,7 +194,7 @@ Very little, deliberately:
 2. **Config layering + `ReloadSettings`** — small, and needed by every plugin
    on a read-only-`/usr` device regardless of what else lands.
 3. **Systemd credentials for secrets** — packaging only, no protocol change.
-4. **Writable browse paths** — once there is a concrete second consumer
+4. ~~**Writable browse paths**~~ — **Done**, see above. Originally: once there is a concrete second consumer
    (presets, favourites) rather than only the streaming plugin, so the shape is
    validated against more than one case. Now cheaper than when this was
    written: the namespace, the item vocabulary and the proxying pattern all

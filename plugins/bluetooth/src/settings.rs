@@ -20,6 +20,10 @@ pub struct Settings {
 
     /// Claim the audio path automatically when a device connects.
     pub auto_activate: bool,
+
+    /// How many paired devices to offer while they are not connected, the
+    /// most recently used first. Selecting one connects to it.
+    pub recent_devices: usize,
 }
 
 impl Default for Settings {
@@ -27,6 +31,7 @@ impl Default for Settings {
         Self {
             node_match_key: "api.bluez5.address".to_owned(),
             auto_activate: true,
+            recent_devices: 3,
         }
     }
 }
@@ -48,11 +53,13 @@ mod tests {
             r#"
             node_match_key = "node.name"
             auto_activate = false
+            recent_devices = 0
             "#,
         )
         .unwrap();
         assert_eq!(settings.node_match_key, "node.name");
         assert!(!settings.auto_activate);
+        assert_eq!(settings.recent_devices, 0);
     }
 
     #[test]

@@ -31,6 +31,12 @@ pub const KEY_SOURCE_ID: &str = "batahola:sourceId";
 /// entry. Present only on containers, and only in browse or search results.
 pub const KEY_CONTAINER_PATH: &str = "batahola:containerPath";
 
+pub const KEY_COMMENT: &str = "xesam:comment";
+pub const KEY_URL: &str = "xesam:url";
+/// Batahola extension: present and true on browse entries the user may
+/// change; see `TrackMetadata::writable`.
+pub const KEY_WRITABLE: &str = "batahola:writable";
+
 /// A decoded metadata map.
 pub type MetadataMap = HashMap<String, OwnedVariant>;
 
@@ -64,6 +70,11 @@ pub fn encode(meta: &TrackMetadata) -> MetadataMap {
     put_str(&mut map, KEY_GENRE, meta.genre.as_ref());
     put_str(&mut map, KEY_ART_URL, meta.artwork_uri.as_ref());
     put_str(&mut map, KEY_CONTAINER_PATH, meta.container_path.as_ref());
+    put_str(&mut map, KEY_COMMENT, meta.comment.as_ref());
+    put_str(&mut map, KEY_URL, meta.url.as_ref());
+    if meta.writable {
+        put(&mut map, KEY_WRITABLE, Variant::from(true));
+    }
     put_u32(&mut map, KEY_TRACK_NUMBER, meta.track_number);
     put_u32(&mut map, KEY_DISC_NUMBER, meta.disc_number);
     put_u32(&mut map, KEY_YEAR, meta.year);
@@ -121,6 +132,13 @@ pub fn decode(map: &MetadataMap) -> TrackMetadata {
         duration,
         artwork_uri: get_string(map, KEY_ART_URL),
         container_path: get_string(map, KEY_CONTAINER_PATH),
+        comment: get_string(map, KEY_COMMENT),
+        url: get_string(map, KEY_URL),
+        writable: map
+            .get(KEY_WRITABLE)
+            .and_then(|value| value.try_clone().ok())
+            .and_then(|value| bool::try_from(value).ok())
+            .unwrap_or(false),
     }
 }
 
@@ -146,6 +164,9 @@ mod tests {
             duration: Some(Duration::from_millis(218_500)),
             artwork_uri: Some("http://localhost:8080/art/1".into()),
             container_path: None,
+            comment: Some("Remastered".into()),
+            url: Some("file:///music/cohen/suzanne.flac".into()),
+            writable: true,
         };
 
         assert_eq!(decode(&encode(&original)), original);

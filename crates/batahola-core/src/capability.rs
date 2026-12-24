@@ -68,6 +68,17 @@ bitflags! {
         /// links. It is not DRM and the daemon never claims that it is.
         const PROTECTED_CONTENT = 1 << 14;
 
+        /// Some of the source's containers belong to the user: items can be
+        /// added, updated and removed. Which ones is marked per browse
+        /// entry, see `TrackMetadata::writable`.
+        const EDITABLE = 1 << 15;
+
+        /// The source is known but not there right now, like a phone that was
+        /// used before. Activating it establishes the connection first; while
+        /// that lasts it reports `Buffering`, and if it fails the source
+        /// releases the path again.
+        const DISCONNECTED = 1 << 16;
+
         /// The common set for a local, fully controllable library source.
         const LOCAL_LIBRARY = Self::PLAY.bits()
             | Self::PAUSE.bits()

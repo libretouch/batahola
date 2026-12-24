@@ -124,6 +124,25 @@ Four mechanisms, none involving a list of known plugins:
   daemon, so a plugin defines whatever settings it likes while the daemon's own
   schema stays strict.
 
+### Either side may restart at any time
+
+The daemon, a plugin, or a service behind a plugin such as bluetoothd can
+crash or restart in any order. The daemon takes its bus name only after its
+interfaces exist, so a plugin that sees the name can register. A plugin whose
+daemon went away registers again and reports its sources, nodes, status and
+metadata anew. No start order is required for this.
+
+### Settings are kept by whoever applies them
+
+The daemon keeps the master volume and the bass setting in files in its state
+directory; a plugin keeps its own, such as the saved radio stations. Control
+surfaces keep nothing.
+
+Bass is a cut in whole steps from 0 to -9. A filter-chain in front of the sink
+(`sink.filter`) mixes the signal with a copy that went through a low shelf, and
+the daemon sets the weights. Without such a filter the setting has no effect.
+See [`crates/batahola-daemon/src/bass.rs`](../crates/batahola-daemon/src/bass.rs).
+
 ### Multi-room is designed for, not built
 
 The sink being the graph driver gives a single local master clock, and every
@@ -153,6 +172,7 @@ example drop-ins — are in [`packaging/`](../packaging).
   daemon  --Activate(cause)/Play/Seek/Browse---->    plugin   (org.batahola.Source1)
   control --Play/ActivateSource/SetVolume------->    daemon   (org.batahola.Control1)
   control --Browse/Search/ActivateSourceItem---->    daemon   (proxied to Source1)
+  control --AddItem/UpdateItem/RemoveItem------->    daemon   (proxied to Source1)
   daemon  --PropertiesChanged / signals-------->     control  (broadcast)
 ```
 
@@ -179,20 +199,28 @@ path, but nothing else in the MPRIS/xesam vocabulary says which returned
 entries *have* one; without it a tree cannot be walked. An entry may carry both
 a container path and a track id.
 
-Plugins send `PROTOCOL_VERSION` at registration. A major mismatch is refused
+A list that the user may change, such as their own stations, is marked with
+`batahola:writable`, and its source with the capability `EDITABLE`. `AddItem`,
+`UpdateItem` and `RemoveItem` (protocol 1.5) then change it. As with browsing,
+the daemon only passes them on; the plugin validates and stores.
+
+The radio plugin's catalogue has three parts: the user's own stations, an
+online directory (Radio Browser by default) that is searched and browsed on
+demand, and stations from the plugin's settings.
+
+### Sources that are not connected
+
+A source with the capability `DISCONNECTED` (protocol 1.6) can be chosen but is
+not there yet. The Bluetooth plugin lists the last few paired devices this way
+(`recent_devices`, three by default), and choosing one connects to it. Its id
+stays the same once it is connected.
+
+Plugins send `PROTOCOL_VERSION` (now 1.6) at registration. A major mismatch is refused
 outright rather than guessed at, because a plugin that misunderstands the node
 handshake produces silence — much harder to diagnose than a refusal to start.
 
 ## Status
 
-313 tests, clippy clean at pedantic level.
-
-Complete and tested: the domain model, wire protocol (1.4), resampling policy,
-routing policy, crossfades, configuration with third-party drop-in merging, the
-null backend, the daemon's `Daemon1`/`Control1` service with grant execution
-and fade driving, the PipeWire backend (registry, per-channel linking, gain
-PODs, match resolution), and four plugins — Bluetooth A2DP, aux, HTTP
-streaming (internet radio), and an HTTP control surface.
-
-Not verified: anything touching real hardware. See the known gaps in
+The daemon and the Bluetooth, radio and aux plugins run on a real speaker with
+the PipeWire backend. What is missing or untested is listed under known gaps in
 [../README.md](../README.md).

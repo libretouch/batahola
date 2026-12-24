@@ -1,5 +1,8 @@
 # MVP implementation plans
 
+> **Historical.** All five workstreams are done, and the protocol has moved on
+> since. See [../ARCHITECTURE.md](../ARCHITECTURE.md) for the current design.
+
 **Goal:** exercise Bluetooth playback, aux input, and switching between them,
 driven from a minimal HTTP control surface.
 

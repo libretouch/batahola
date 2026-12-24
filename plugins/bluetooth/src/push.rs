@@ -2,32 +2,23 @@
 //! of the plugin protocol.
 //!
 //! `batahola_plugin::run` owns the connection that serves the daemon's
-//! inbound `Source1` calls (`activate`, `play`, ...) and performs the SDK's
-//! own registration — but it never hands the resulting `PluginContext` back
-//! to the [`SourceHandler`](batahola_plugin::SourceHandler) impl, and that
-//! impl's methods do not receive one either. There is currently no way for a
-//! discovery-driven plugin to call `update_sources`/`announce_node_match`/
-//! `report_status`/`report_metadata`/`request_activation` from a background
-//! task, or even from inside `activate`/`deactivate` themselves — exactly
-//! what this plugin needs to do when a phone connects on its own schedule.
+//! inbound `Source1` calls (`activate`, `play`, ...) and registers the plugin.
+//! This one carries only what the plugin volunteers. It does not register:
+//! the watch task waits for [`SourceHandler::started`] before its first call,
+//! and announces everything again each time that is called.
 //!
-//! `batahola-plugin` is frozen for this round (see `docs/plans/README.md`),
-//! so rather than change it, this plugin opens its own lightweight
-//! connection purely for outbound `Daemon1` calls, alongside the SDK's
-//! connection which keeps handling everything inbound. It registers on this
-//! connection too (harmless — `register` is documented as safe to call again
-//! as a refresh) so that outbound calls are never in a race with the SDK's
-//! own registration completing.
-//!
-//! This is a workaround for what looks like a genuine gap in
-//! `batahola-plugin`, not the intended design — see the report for this
-//! workstream.
+//! [`SourceHandler::started`]: batahola_plugin::SourceHandler::started
 
-use batahola_core::{PlaybackStatus, PluginId, SourceId, TrackMetadata, capability::PluginRole};
+use batahola_core::{PlaybackStatus, PluginId, SourceId, TrackMetadata};
 use batahola_ipc::{
-    DEFAULT_BUS_ADDRESS_ENV, PROTOCOL_VERSION, SourceDescriptor, proxy::DaemonProxy,
+    DEFAULT_BUS_ADDRESS_ENV, SourceDescriptor,
+    proxy::{ControlProxy, DaemonProxy},
 };
-use zbus::{Connection, connection};
+use zbus::{Connection, connection, proxy::CacheProperties};
+
+/// The watch loop makes these calls one after the other; an answer that never
+/// comes must not stop it for good.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Outbound calls into the daemon's `Daemon1` interface, independent of the
 /// connection `batahola_plugin::run` manages for inbound calls.
@@ -35,6 +26,7 @@ use zbus::{Connection, connection};
 pub struct DaemonPush {
     plugin_id: PluginId,
     daemon: DaemonProxy<'static>,
+    control: ControlProxy<'static>,
 }
 
 impl DaemonPush {
@@ -46,22 +38,35 @@ impl DaemonPush {
         let connection: Connection = match address {
             Some(address) => {
                 connection::Builder::address(address.as_str())
+                    .method_timeout(CALL_TIMEOUT)
                     .build()
                     .await?
             }
-            None => connection::Builder::session().build().await?,
+            None => {
+                connection::Builder::session()
+                    .method_timeout(CALL_TIMEOUT)
+                    .build()
+                    .await?
+            }
         };
         let daemon = DaemonProxy::new(&connection).await?;
-        Ok(Self { plugin_id, daemon })
+        let control = ControlProxy::builder(&connection)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?;
+        Ok(Self {
+            plugin_id,
+            daemon,
+            control,
+        })
     }
 
-    /// Register (or re-register) this plugin with its current sources.
-    pub async fn register(&self, sources: &[SourceDescriptor]) -> zbus::Result<()> {
-        let role = (PluginRole::SOURCE | PluginRole::CONTROL).bits();
-        self.daemon
-            .register(self.plugin_id.as_str(), PROTOCOL_VERSION, role, sources)
-            .await?;
-        Ok(())
+    /// Whether `source` holds the audio path.
+    pub async fn is_active(&self, source: &SourceId) -> bool {
+        self.control
+            .active_source()
+            .await
+            .is_ok_and(|active| active == source.as_str())
     }
 
     pub async fn update_sources(&self, sources: &[SourceDescriptor]) -> zbus::Result<()> {

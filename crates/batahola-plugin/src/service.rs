@@ -4,9 +4,10 @@ use std::{sync::Arc, time::Duration};
 
 use batahola_core::{ActivationCause, SampleRate, SourceId, TrackId, Volume};
 use batahola_ipc::{
-    DEFAULT_BUS_ADDRESS_ENV, PLUGIN_OBJECT_PATH, PROTOCOL_VERSION, metadata::MetadataMap,
-    proxy::DaemonProxy,
+    DAEMON_BUS_NAME, DEFAULT_BUS_ADDRESS_ENV, PLUGIN_OBJECT_PATH, PROTOCOL_VERSION,
+    metadata::MetadataMap, proxy::DaemonProxy,
 };
+use futures_util::StreamExt;
 use zbus::{Connection, connection};
 
 use crate::{Error, PluginConfig, PluginContext, handler::SourceHandler};
@@ -23,7 +24,10 @@ struct SourceService {
 fn to_fdo(err: batahola_core::Error) -> zbus::fdo::Error {
     match err {
         batahola_core::Error::Unsupported { .. } => zbus::fdo::Error::NotSupported(err.to_string()),
-        batahola_core::Error::UnknownSource(_) => zbus::fdo::Error::UnknownObject(err.to_string()),
+        batahola_core::Error::UnknownSource(_) | batahola_core::Error::UnknownItem(_) => {
+            zbus::fdo::Error::UnknownObject(err.to_string())
+        }
+        batahola_core::Error::InvalidItem(_) => zbus::fdo::Error::InvalidArgs(err.to_string()),
         other => zbus::fdo::Error::Failed(other.to_string()),
     }
 }
@@ -119,6 +123,53 @@ impl SourceService {
         Ok(items.iter().map(batahola_ipc::metadata::encode).collect())
     }
 
+    async fn add_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item: MetadataMap,
+    ) -> zbus::fdo::Result<String> {
+        self.handler
+            .add_item(
+                &SourceId::new(source_id),
+                path,
+                &batahola_ipc::metadata::decode(&item),
+            )
+            .await
+            .map(|id| id.as_str().to_owned())
+            .map_err(to_fdo)
+    }
+
+    async fn update_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+        changes: MetadataMap,
+    ) -> zbus::fdo::Result<()> {
+        self.handler
+            .update_item(
+                &SourceId::new(source_id),
+                path,
+                &TrackId::new(item_id),
+                &batahola_ipc::metadata::decode(&changes),
+            )
+            .await
+            .map_err(to_fdo)
+    }
+
+    async fn remove_item(
+        &self,
+        source_id: &str,
+        path: &str,
+        item_id: &str,
+    ) -> zbus::fdo::Result<()> {
+        self.handler
+            .remove_item(&SourceId::new(source_id), path, &TrackId::new(item_id))
+            .await
+            .map_err(to_fdo)
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     async fn set_volume(&self, source_id: &str, volume: f64) -> zbus::fdo::Result<()> {
         self.handler
@@ -149,8 +200,10 @@ async fn connect(config: &PluginConfig) -> Result<Connection, Error> {
         None => connection::Builder::session(),
     };
 
-    Ok(builder.name(config.id.bus_name()).build().await?)
+    Ok(builder.build().await?)
 }
+
+const REGISTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Register with the daemon, refusing an incompatible protocol version.
 async fn register(
@@ -161,14 +214,18 @@ async fn register(
     let daemon = DaemonProxy::new(connection).await?;
     let sources = handler.sources().await;
 
-    let reply = daemon
-        .register(
+    // Bounded, so that a lost call is repeated rather than waited for.
+    let reply = tokio::time::timeout(
+        REGISTER_TIMEOUT,
+        daemon.register(
             config.id.as_str(),
             PROTOCOL_VERSION,
             config.role.bits(),
             &sources,
-        )
-        .await?;
+        ),
+    )
+    .await
+    .map_err(|_| zbus::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)))??;
 
     if !PROTOCOL_VERSION.is_compatible_with(reply.daemon_version) {
         return Err(Error::Core(batahola_core::Error::ProtocolMismatch {
@@ -206,14 +263,20 @@ pub(crate) async fn serve(
             },
         )
         .await?;
+    // After the interface, so that no call finds the name without it.
+    connection.request_name(config.id.bus_name()).await?;
 
     let mut shutdown = Box::pin(shutdown_signal());
+    let mut daemon = DaemonOwner::watch(&connection).await?;
 
     loop {
         // The daemon may not be up yet, and on an appliance it may restart under
         // us. Retrying is the normal path, not an error path.
         let mut attempt = 0u32;
         let context = loop {
+            // Noted before registering: a daemon that is replaced while the
+            // call is under way then counts as a change below.
+            daemon.note().await?;
             tokio::select! {
                 () = &mut shutdown => return Ok(()),
                 result = register(&config, &connection, &handler) => {
@@ -252,23 +315,60 @@ pub(crate) async fn serve(
 
                 return Ok(());
             }
-            () = wait_for_daemon_exit(&connection) => {
-                tracing::info!(plugin = %config.id, "daemon disappeared, will re-register");
+            result = daemon.changed() => {
+                result?;
+                tracing::info!(plugin = %config.id, "daemon went away or restarted; registering again");
             }
         }
     }
 }
 
-/// Wait for the daemon service to disappear from the bus by polling.
-async fn wait_for_daemon_exit(connection: &Connection) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+/// Which process currently is the daemon.
+///
+/// Told by the bus rather than polled: a daemon that crashes and is back
+/// within a second has forgotten every plugin, and a poll would see it present
+/// both times.
+struct DaemonOwner {
+    dbus: zbus::fdo::DBusProxy<'static>,
+    changes: zbus::fdo::NameOwnerChangedStream,
+    /// The daemon's unique bus name when last noted, or `None` without one.
+    current: Option<String>,
+}
 
-        // While the daemon still exists, check again later.
-        if DaemonProxy::new(connection).await.is_err() {
-            tracing::debug!("daemon disappeared or became unreachable");
-            return;
+impl DaemonOwner {
+    async fn watch(connection: &Connection) -> Result<Self, Error> {
+        let dbus = zbus::fdo::DBusProxy::new(connection).await?;
+        let changes = dbus
+            .receive_name_owner_changed_with_args(&[(0, DAEMON_BUS_NAME)])
+            .await?;
+        Ok(Self {
+            dbus,
+            changes,
+            current: None,
+        })
+    }
+
+    async fn note(&mut self) -> Result<(), Error> {
+        let name = zbus::names::BusName::try_from(DAEMON_BUS_NAME)?;
+        self.current = match self.dbus.get_name_owner(name).await {
+            Ok(owner) => Some(owner.to_string()),
+            Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
+            Err(err) => return Err(zbus::Error::from(err).into()),
+        };
+        Ok(())
+    }
+
+    /// Return once the daemon is another process than the one noted, or none.
+    /// Fails when the bus itself is gone, which only a restart can mend.
+    async fn changed(&mut self) -> Result<(), Error> {
+        while let Some(signal) = self.changes.next().await {
+            let args = signal.args()?;
+            let owner = args.new_owner().as_ref().map(ToString::to_string);
+            if owner != self.current {
+                return Ok(());
+            }
         }
+        Err(zbus::Error::from(std::io::Error::from(std::io::ErrorKind::NotConnected)).into())
     }
 }
 

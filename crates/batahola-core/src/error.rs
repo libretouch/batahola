@@ -38,6 +38,18 @@ pub enum Error {
         ours: u32,
     },
 
+    /// An item to add or change is not acceptable as given.
+    #[error("{0}")]
+    InvalidItem(String),
+
+    #[error("no such item: {0}")]
+    UnknownItem(String),
+
+    /// Something the source depends on, such as an online catalogue, does not
+    /// answer.
+    #[error("{0}")]
+    Unavailable(String),
+
     #[error("audio backend: {0}")]
     Audio(String),
 }

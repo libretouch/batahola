@@ -125,6 +125,10 @@ enum Command {
         gain: f32,
         reply: mpsc::Sender<Result<()>>,
     },
+    SetFilterControls {
+        controls: Vec<(String, f32)>,
+        reply: mpsc::Sender<Result<()>>,
+    },
     Shutdown,
 }
 
@@ -172,6 +176,7 @@ impl PipewireBackend {
 
         let thread_registry = Arc::clone(&node_registry);
         let device = config.device.clone();
+        let filter = config.filter.clone();
         let rate_hz = config.rate_hz;
         let force_rate = config.force_rate;
         let volume_law = config.volume_law()?;
@@ -180,7 +185,10 @@ impl PipewireBackend {
             .name("pipewire-backend".into())
             .spawn(move || {
                 run(
-                    &device,
+                    &Targets {
+                        device: &device,
+                        filter: &filter,
+                    },
                     rate_hz,
                     force_rate,
                     volume_law,
@@ -319,6 +327,15 @@ impl AudioBackend for PipewireBackend {
         wait_for_reply(&rx, COMMAND_TIMEOUT)?
     }
 
+    fn set_filter_controls(&mut self, controls: &[(String, f32)]) -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::SetFilterControls {
+            controls: controls.to_vec(),
+            reply,
+        })?;
+        wait_for_reply(&rx, COMMAND_TIMEOUT)?
+    }
+
     fn attached(&self) -> Vec<StreamHandle> {
         self.attached
             .lock()
@@ -346,6 +363,13 @@ struct PortRecord {
 #[derive(Default)]
 struct ThreadLocalState {
     sink_node_id: Option<u32>,
+    /// `[sink] filter`: the node sources link into instead of the sink.
+    /// Empty when none is configured.
+    filter_name: String,
+    filter_node_id: Option<u32>,
+    /// The filter controls last asked for, put back when the filter node
+    /// (re)appears -- it starts at its configured defaults.
+    filter_controls: BTreeMap<String, f32>,
     /// The card behind the sink, taken from the sink node's `device.id`.
     /// Master volume is a property of the card's route, not of the node --
     /// see route.rs.
@@ -416,6 +440,14 @@ fn on_global(
                     );
                 }
             }
+            let is_filter = !state.filter_name.is_empty()
+                && state.filter_node_id.is_none()
+                && props.get("node.name") == Some(&state.filter_name)
+                && props.get("media.class").map(String::as_str) == Some("Audio/Sink");
+            if is_filter {
+                tracing::info!(node = global.id, name = %state.filter_name, "resolved filter node");
+                state.filter_node_id = Some(global.id);
+            }
             if let Some(node_proxy) = node_proxy {
                 let info_registry = Arc::clone(node_registry);
                 let listener = node_proxy
@@ -432,6 +464,9 @@ fn on_global(
                     .register();
                 state.node_listeners.insert(global.id, listener);
                 state.node_proxies.insert(global.id, node_proxy);
+                if is_filter && !state.filter_controls.is_empty() {
+                    apply_filter_controls(&state, global.id);
+                }
             }
         }
         ObjectType::Device => {
@@ -549,6 +584,10 @@ fn on_global_remove(
         tracing::warn!(node = id, "the resolved sink node disappeared");
         state.sink_node_id = None;
     }
+    if state.filter_node_id == Some(id) {
+        tracing::warn!(node = id, "the filter node disappeared");
+        state.filter_node_id = None;
+    }
 }
 
 /// Block until the initial burst of registry events (everything that existed
@@ -629,6 +668,15 @@ fn attach_node(
         let state = state.borrow();
         let Some(sink_id) = state.sink_node_id else {
             return Err(Error::Audio("no sink resolved yet".into()));
+        };
+        // With a filter configured, sources go through it; its own output
+        // reaches the sink.
+        let sink_id = if state.filter_name.is_empty() {
+            sink_id
+        } else {
+            state.filter_node_id.ok_or_else(|| {
+                Error::Audio(format!("filter `{}` not resolved yet", state.filter_name))
+            })?
         };
         let source_ports: Vec<PortInfo> = state
             .ports
@@ -727,6 +775,37 @@ fn set_gain_on(
     Ok(())
 }
 
+/// Send the stored filter controls to the filter node. The caller holds the
+/// state borrow; a missing proxy is logged, not fatal -- the controls are
+/// applied again when the node appears.
+fn apply_filter_controls(state: &ThreadLocalState, node_id: u32) {
+    let Some(proxy) = state.node_proxies.get(&node_id) else {
+        tracing::debug!(node = node_id, "filter node has no proxy yet");
+        return;
+    };
+    let controls: Vec<(String, f32)> = state
+        .filter_controls
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let bytes = gain::params_pod(&controls);
+    if let Some(pod) = Pod::from_bytes(&bytes) {
+        proxy.set_param(ParamType::Props, 0, pod);
+        tracing::debug!(node = node_id, ?controls, "filter controls set");
+    }
+}
+
+fn set_filter_controls_on(state: &Rc<RefCell<ThreadLocalState>>, controls: Vec<(String, f32)>) {
+    let mut state = state.borrow_mut();
+    if state.filter_name.is_empty() {
+        return;
+    }
+    state.filter_controls.extend(controls);
+    if let Some(node_id) = state.filter_node_id {
+        apply_filter_controls(&state, node_id);
+    }
+}
+
 /// Set the speaker's volume, preferring the card's hardware route.
 ///
 /// The route is the real control: it lands in the codec's mixer, so nothing
@@ -806,6 +885,10 @@ fn handle_command(
                 .unwrap_or(2);
             let _ = reply.send(set_gain_on(state, node.0, gain, channels));
         }
+        Command::SetFilterControls { controls, reply } => {
+            set_filter_controls_on(state, controls);
+            let _ = reply.send(Ok(()));
+        }
         Command::Shutdown => main_loop.quit(),
     }
 }
@@ -827,6 +910,7 @@ type Connected = (
 )]
 fn connect(
     device: &str,
+    filter: &str,
     rate_hz: u32,
     force_rate: bool,
     node_registry: &Arc<Mutex<NodeRegistry>>,
@@ -844,7 +928,10 @@ fn connect(
         .get_registry_rc()
         .map_err(|err| Error::Audio(format!("failed to get the PipeWire registry: {err}")))?;
 
-    let state = Rc::new(RefCell::new(ThreadLocalState::default()));
+    let state = Rc::new(RefCell::new(ThreadLocalState {
+        filter_name: filter.to_owned(),
+        ..ThreadLocalState::default()
+    }));
 
     let listener_state = Rc::clone(&state);
     let listener_registry_rc = registry_rc.clone();
@@ -965,8 +1052,15 @@ fn connect(
     ))
 }
 
+/// The nodes the backend works with: the sink (`[sink] device`) and the
+/// filter in front of it (`[sink] filter`, empty for none).
+struct Targets<'a> {
+    device: &'a str,
+    filter: &'a str,
+}
+
 fn run(
-    device: &str,
+    targets: &Targets<'_>,
     rate_hz: u32,
     force_rate: bool,
     volume_law: VolumeLaw,
@@ -974,7 +1068,13 @@ fn run(
     cmd_rx: pipewire::channel::Receiver<Command>,
     ready: &mpsc::Sender<Result<SampleRate>>,
 ) {
-    match connect(device, rate_hz, force_rate, node_registry) {
+    match connect(
+        targets.device,
+        targets.filter,
+        rate_hz,
+        force_rate,
+        node_registry,
+    ) {
         Ok((main_loop, core, state, sink_rate, registry, registry_listener)) => {
             // A listener borrows its registry proxy rather than owning it,
             // and unregisters itself when dropped. Keep both in this scope for

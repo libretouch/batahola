@@ -61,6 +61,12 @@ pub trait AudioBackend: Debug + Send {
     /// not disturb the level the user set.
     fn set_node_gain(&mut self, node: NodeId, gain: f32) -> Result<()>;
 
+    /// Set named controls of the configured filter (`[sink] filter`), such
+    /// as a filter-chain's `"bass:Gain 1"`. Kept and applied again whenever
+    /// the filter node (re)appears. Without a configured filter this does
+    /// nothing.
+    fn set_filter_controls(&mut self, controls: &[(String, f32)]) -> Result<()>;
+
     /// Currently attached streams, for diagnostics.
     fn attached(&self) -> Vec<StreamHandle>;
 

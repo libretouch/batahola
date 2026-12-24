@@ -20,6 +20,13 @@ pub struct SinkConfig {
     /// system default, which is right on a workstation and wrong on hardware.
     pub device: String,
 
+    /// PipeWire node name of a filter that sources link into instead of the
+    /// sink -- a filter-chain in front of the speaker, for tone controls.
+    /// Its output must reach the sink on its own (the filter-chain's
+    /// `target.object`). Empty links sources straight to the sink. Master
+    /// volume stays on the sink's hardware route either way.
+    pub filter: String,
+
     /// Pin the sink to `rate_hz` and refuse renegotiation.
     ///
     /// On the reference board the codec only runs at one rate, so letting the
@@ -116,6 +123,7 @@ impl Default for SinkConfig {
         Self {
             rate_hz: DEFAULT_SINK_RATE_HZ,
             device: String::new(),
+            filter: String::new(),
             force_rate: true,
             quantum_frames: 1024,
             aux_shares_mclk: true,
