@@ -8,7 +8,10 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -18,13 +21,13 @@ use batahola_core::{
 };
 use batahola_ipc::SourceDescriptor;
 use batahola_plugin::{PluginContext, SourceHandler};
-use tokio::{sync::Mutex, task::AbortHandle};
+use tokio::sync::{Mutex, watch};
 
 use crate::{
     catalogue, descriptor,
     directory::Directory,
     library::{Library, Station},
-    session::Session,
+    session::{Prepared, Session},
     settings::Settings,
 };
 
@@ -50,14 +53,47 @@ struct Radio {
     /// rather than `std`'s — holding it across an `.await` is exactly what
     /// it is for.
     session: Mutex<Option<Session>>,
+
+    /// The number of the last [`Turn`] or interruption.
+    turns: watch::Sender<u64>,
+    /// The number of the last turn that is not finished, or 0.
+    starting: Arc<AtomicU64>,
+}
+
+/// The right to connect to a station, until something else is asked for.
+///
+/// Connecting takes seconds, and someone looking for something to listen to
+/// does not wait for each station. Only the last choice may play.
+#[derive(Debug)]
+struct Turn {
+    number: u64,
+    turns: watch::Receiver<u64>,
+    starting: Arc<AtomicU64>,
+}
+
+impl Turn {
+    /// `work`, or `None` as soon as something else is asked for.
+    async fn unless_over<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut turns = self.turns.clone();
+        tokio::select! {
+            biased;
+            _ = turns.wait_for(|last| *last != self.number) => None,
+            result = work => Some(result),
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ =
+            self.starting
+                .compare_exchange(self.number, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug)]
 pub struct RadioHandler {
     radio: Arc<Radio>,
-    /// A resume under way in the background; whatever is asked for next
-    /// replaces it.
-    resuming: StdMutex<Option<AbortHandle>>,
 }
 
 impl Radio {
@@ -112,22 +148,12 @@ impl Radio {
         }
     }
 
-    async fn connect(&self, source: &SourceId, station: &Station) -> Result<Session> {
-        Session::start(
-            self.context(source)?,
-            source,
-            &self.settings.display_name,
-            station.clone(),
-            &self.settings,
-        )
-        .await
-    }
-
-    /// Start `station`. If a directory station does not answer at the address
-    /// known here, it may have moved: ask for the current one and try that.
-    async fn start(&self, source: &SourceId, station: Station) -> Result<Session> {
-        let error = match self.connect(source, &station).await {
-            Ok(session) => return Ok(session),
+    /// Get `station` ready. If a directory station does not answer at the
+    /// address known here, it may have moved: ask for the current one and try
+    /// that.
+    async fn prepare(&self, station: Station) -> Result<Prepared> {
+        let error = match Prepared::new(station.clone(), &self.settings).await {
+            Ok(prepared) => return Ok(prepared),
             Err(error) => error,
         };
         let Some(directory) = &self.directory else {
@@ -140,26 +166,68 @@ impl Radio {
                     url: current.url,
                     ..station
                 };
-                self.connect(source, &moved).await
+                Prepared::new(moved, &self.settings).await
             }
             _ => Err(error),
         }
     }
 
-    /// Replace whatever plays with `station`. The old session goes only once
-    /// the new one has announced its node, so a station that cannot be
-    /// reached leaves the current one playing.
-    async fn play(
-        &self,
-        source: &SourceId,
-        station: Station,
-        session: &mut Option<Session>,
-    ) -> Result<()> {
+    /// End the turn under way, if any.
+    fn interrupt(&self) {
+        self.turns.send_modify(|last| *last += 1);
+    }
+
+    /// End the turn under way, if any, and begin another.
+    fn turn(&self) -> Turn {
+        let mut number = 0;
+        self.turns.send_modify(|last| {
+            *last += 1;
+            number = *last;
+            self.starting.store(number, Ordering::Relaxed);
+        });
+        Turn {
+            number,
+            turns: self.turns.subscribe(),
+            starting: Arc::clone(&self.starting),
+        }
+    }
+
+    /// Whether a station is about to play.
+    fn is_starting(&self) -> bool {
+        self.starting.load(Ordering::Relaxed) == *self.turns.borrow()
+    }
+
+    /// Replace whatever plays with `station`. The old session fades out only
+    /// once the new one is ready to play, so a station that cannot be reached
+    /// leaves the current one playing.
+    ///
+    /// Does nothing, successfully, once `turn` is over.
+    async fn play(&self, source: &SourceId, station: Station, turn: &Turn) -> Result<()> {
+        let context = self.context(source)?;
+        let Some(mut session) = turn.unless_over(self.session.lock()).await else {
+            return Ok(());
+        };
         if session.is_none() {
             self.report(source, PlaybackStatus::Buffering).await;
         }
         let name = station.name.clone();
-        match self.start(source, station).await {
+        let playing = session
+            .as_ref()
+            .is_some_and(|session| !session.is_stopped());
+        let Some(prepared) = turn.unless_over(self.prepare(station)).await else {
+            tracing::info!(station = %name, "something else was chosen meanwhile");
+            return Ok(());
+        };
+        // Not to be interrupted from here on: it is short, and leaves the
+        // daemon with a node that exists.
+        let started = match prepared {
+            Ok(prepared) => {
+                let previous = session.as_ref();
+                Session::start(context, source, &self.settings, prepared, previous).await
+            }
+            Err(err) => Err(err),
+        };
+        match started {
             Ok(started) => {
                 self.library.played(&started.station);
                 *session = Some(started);
@@ -174,8 +242,11 @@ impl Radio {
                     Error::Audio(cause) => format!("{name} does not play: {cause}"),
                     other => format!("{name} does not play: {other}"),
                 });
-                if session.is_none() {
-                    self.report(source, PlaybackStatus::Stopped).await;
+                match session.as_mut() {
+                    None => self.report(source, PlaybackStatus::Stopped).await,
+                    // It failed after the current one had faded out already.
+                    Some(session) if playing && session.is_stopped() => session.resume(),
+                    Some(_) => {}
                 }
                 Err(err)
             }
@@ -193,27 +264,11 @@ impl RadioHandler {
                 settings,
                 ctx: OnceLock::new(),
                 session: Mutex::new(None),
+                // Not 0, which would be a turn that is starting.
+                turns: watch::Sender::new(1),
+                starting: Arc::default(),
             }),
-            resuming: StdMutex::new(None),
         }
-    }
-
-    fn set_resuming(&self, next: Option<AbortHandle>) {
-        let previous = std::mem::replace(
-            &mut *self.resuming.lock().unwrap_or_else(PoisonError::into_inner),
-            next,
-        );
-        if let Some(previous) = previous {
-            previous.abort();
-        }
-    }
-
-    fn is_resuming(&self) -> bool {
-        self.resuming
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|resuming| !resuming.is_finished())
     }
 }
 
@@ -240,7 +295,7 @@ impl SourceHandler for RadioHandler {
     /// and a `Load` for another station may be right behind.
     async fn activate(&self, source: &SourceId, cause: ActivationCause) -> Result<()> {
         self.radio.context(source)?;
-        if self.is_resuming() || self.radio.session.lock().await.is_some() {
+        if self.radio.is_starting() || self.radio.session.lock().await.is_some() {
             // Already holding the path: `Load` (not a bare re-activation) is
             // how a different station gets chosen — see the module docs.
             return Ok(());
@@ -253,20 +308,19 @@ impl SourceHandler for RadioHandler {
 
         tracing::info!(%source, station = %station.id, ?cause, "activating");
         let (radio, source) = (Arc::clone(&self.radio), source.clone());
-        let task = tokio::spawn(async move {
-            tokio::time::sleep(RESUME_DELAY).await;
-            let mut session = radio.session.lock().await;
-            if session.is_none() {
-                let _ = radio.play(&source, station, &mut session).await;
+        let turn = radio.turn();
+        tokio::spawn(async move {
+            let wait = tokio::time::sleep(RESUME_DELAY);
+            if turn.unless_over(wait).await.is_some() {
+                let _ = radio.play(&source, station, &turn).await;
             }
         });
-        self.set_resuming(Some(task.abort_handle()));
         Ok(())
     }
 
     async fn deactivate(&self, source: &SourceId) -> Result<()> {
         tracing::info!(%source, "deactivating");
-        self.set_resuming(None);
+        self.radio.interrupt();
         // Dropping the session stops its decode thread and, via
         // `PlaybackNode`'s own `Drop`, tears the PipeWire node down.
         *self.radio.session.lock().await = None;
@@ -274,7 +328,7 @@ impl SourceHandler for RadioHandler {
     }
 
     async fn play(&self, source: &SourceId) -> Result<()> {
-        if self.is_resuming() {
+        if self.radio.is_starting() {
             return Ok(());
         }
         let mut session = self.radio.session.lock().await;
@@ -300,7 +354,7 @@ impl SourceHandler for RadioHandler {
     }
 
     async fn stop(&self, source: &SourceId) -> Result<()> {
-        self.set_resuming(None);
+        self.radio.interrupt();
         if let Some(session) = self.radio.session.lock().await.as_ref() {
             session.stop_decode();
         }
@@ -309,11 +363,15 @@ impl SourceHandler for RadioHandler {
     }
 
     async fn load(&self, source: &SourceId, track: &TrackId) -> Result<()> {
-        self.set_resuming(None);
+        let turn = self.radio.turn();
         // Found before `context`: an unknown station is a request error that
         // has nothing to do with whether registration has completed, and
         // should be reported as such rather than masked by it.
-        let station = match self.radio.station(track.as_str()).await {
+        let found = turn.unless_over(self.radio.station(track.as_str())).await;
+        let Some(found) = found else {
+            return Ok(());
+        };
+        let station = match found {
             Ok(station) => station,
             Err(err) => {
                 if self.radio.session.lock().await.is_none() {
@@ -325,8 +383,7 @@ impl SourceHandler for RadioHandler {
         self.radio.context(source)?;
 
         tracing::info!(%source, station = %station.id, "loading");
-        let mut session = self.radio.session.lock().await;
-        self.radio.play(source, station, &mut session).await
+        self.radio.play(source, station, &turn).await
     }
 
     async fn browse(&self, source: &SourceId, path: &str) -> Result<Vec<TrackMetadata>> {
@@ -429,6 +486,38 @@ mod tests {
         let handler = radio("idle");
         assert!(handler.stop(&source()).await.is_ok());
         assert!(handler.deactivate(&source()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn only_the_last_choice_counts() {
+        let handler = radio("turns");
+        assert!(!handler.radio.is_starting());
+
+        // Accepts connections and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let station = Station {
+            url: format!("http://{}/", silent.local_addr().unwrap()),
+            ..crate::library::tests::station("silent", "Silent")
+        };
+        let first = handler.radio.turn();
+        let connecting = first.unless_over(handler.radio.prepare(station));
+        let chosen_again = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            handler.radio.turn()
+        };
+        let both = async { tokio::join!(connecting, chosen_again) };
+        let (prepared, second) = tokio::time::timeout(Duration::from_secs(1), both)
+            .await
+            .expect("the first choice is still connecting");
+        assert!(prepared.is_none());
+
+        drop(first);
+        assert!(handler.radio.is_starting(), "the second is");
+        assert_eq!(second.unless_over(async { 1 }).await, Some(1));
+
+        handler.stop(&source()).await.unwrap();
+        assert!(!handler.radio.is_starting());
+        assert_eq!(second.unless_over(async { 1 }).await, None);
     }
 
     #[tokio::test]
