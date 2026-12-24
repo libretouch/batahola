@@ -36,6 +36,10 @@ use crate::{
 /// previous station would be heard first.
 const RESUME_DELAY: Duration = Duration::from_millis(300);
 
+/// How long a choice must stand before it is connected to, if the one before
+/// it was not even playing yet.
+const SETTLE_DELAY: Duration = Duration::from_millis(400);
+
 #[derive(Debug)]
 struct Radio {
     settings: Settings,
@@ -363,6 +367,9 @@ impl SourceHandler for RadioHandler {
     }
 
     async fn load(&self, source: &SourceId, track: &TrackId) -> Result<()> {
+        // Connecting is hard work for a small processor. Someone who has
+        // chosen again already may do so once more.
+        let hurried = self.radio.is_starting();
         let turn = self.radio.turn();
         // Found before `context`: an unknown station is a request error that
         // has nothing to do with whether registration has completed, and
@@ -383,6 +390,12 @@ impl SourceHandler for RadioHandler {
         self.radio.context(source)?;
 
         tracing::info!(%source, station = %station.id, "loading");
+        if hurried {
+            let settled = turn.unless_over(tokio::time::sleep(SETTLE_DELAY)).await;
+            if settled.is_none() {
+                return Ok(());
+            }
+        }
         self.radio.play(source, station, &turn).await
     }
 

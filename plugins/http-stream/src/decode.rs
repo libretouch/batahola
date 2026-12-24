@@ -74,14 +74,14 @@ fn run(
     url: &str,
     settings: &DecodeSettings,
     ring: &Samples,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     format_tx: tokio::sync::oneshot::Sender<Result<Format, Error>>,
 ) {
     let mut format_tx = Some(format_tx);
     let mut attempt = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
-        match connect_and_probe(url, settings) {
+        match connect_and_probe(url, settings, stop) {
             Ok(mut session) => {
                 attempt = 0;
                 let capacity = ring::capacity(
@@ -97,6 +97,7 @@ fn run(
 
                 decode_loop(&mut session, ring, capacity, stop);
             }
+            Err(_) if stop.load(Ordering::Relaxed) => return,
             Err(err) => {
                 if let Some(tx) = format_tx.take_if(|tx| !tx.is_closed()) {
                     // The station never played at all; the caller is still
@@ -206,17 +207,40 @@ fn playlist_entry(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn connect_and_probe(url: &str, settings: &DecodeSettings) -> Result<Session, Error> {
+/// A stream that ends once `stop` is set, wherever it is being read.
+struct Stoppable<R> {
+    stream: R,
+    stop: Arc<AtomicBool>,
+}
+
+impl<R: std::io::Read> std::io::Read for Stoppable<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        self.stream.read(buffer)
+    }
+}
+
+fn connect_and_probe(
+    url: &str,
+    settings: &DecodeSettings,
+    stop: &Arc<AtomicBool>,
+) -> Result<Session, Error> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(settings.connect_timeout)
         .user_agent(settings.user_agent.clone())
         .build()
         .map_err(|err| Error::Audio(format!("building the HTTP client: {err}")))?;
 
-    let response = open(&client, url)?;
+    // Reading what is no longer wanted takes the processor from what plays.
+    let stream = Stoppable {
+        stream: open(&client, url)?,
+        stop: Arc::clone(stop),
+    };
 
     let mss = MediaSourceStream::new(
-        Box::new(ReadOnlySource::new(response)),
+        Box::new(ReadOnlySource::new(stream)),
         MediaSourceStreamOptions::default(),
     );
 
@@ -346,6 +370,20 @@ fn downmix(samples: &[f32], input_channels: usize, output_channels: u16) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_ends_once_it_is_stopped() {
+        use std::io::Read as _;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut stream = Stoppable {
+            stream: std::io::repeat(1),
+            stop: Arc::clone(&stop),
+        };
+        let mut buffer = [0; 8];
+        assert_eq!(stream.read(&mut buffer).unwrap(), 8);
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(stream.read(&mut buffer).unwrap(), 0);
+    }
 
     #[test]
     fn a_playlist_names_its_first_stream() {
