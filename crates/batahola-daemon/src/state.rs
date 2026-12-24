@@ -322,6 +322,33 @@ impl Published {
     }
 }
 
+/// What the speaker is set to.
+#[derive(Debug)]
+struct Output {
+    /// The volume asked for, once there is one.
+    volume: Option<Volume>,
+    /// The part of it that is heard, on its way to `target`.
+    scale: f32,
+    /// What full volume stands for; see [`DaemonState::set_max_volume`].
+    target: f32,
+    gliding: bool,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            volume: None,
+            scale: 1.0,
+            target: 1.0,
+            gliding: false,
+        }
+    }
+}
+
+/// How a new [`Output::target`] is approached: the whole range takes 2 s.
+const GLIDE_STEP: f32 = 0.025;
+const GLIDE_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 50 });
+
 /// Everything the two bus interfaces need, guarded by its own lock so a
 /// handler only ever holds the one mutex its current step requires.
 #[derive(Debug)]
@@ -373,6 +400,8 @@ pub struct DaemonState<L: PluginLink> {
     bass: Mutex<i32>,
     /// Where `bass` survives restarts; `None` keeps it in memory only.
     bass_store: Option<BassStore>,
+    /// See [`Output`].
+    output: Mutex<Output>,
     /// See `VolumeConfig::render_source_volume`.
     render_source_volume: bool,
     /// See `RoutingConfig::overlap`.
@@ -408,6 +437,7 @@ impl<L: PluginLink> DaemonState<L> {
             volume_store: None,
             bass: Mutex::new(bass::BASS_MAX),
             bass_store: None,
+            output: Mutex::new(Output::default()),
             render_source_volume: false,
             overlap: true,
             link,
@@ -1176,7 +1206,55 @@ impl<L: PluginLink> DaemonState<L> {
         }
     }
 
+    #[must_use]
+    pub async fn max_volume(&self) -> f64 {
+        f64::from(self.output.lock().await.target)
+    }
+
+    /// Set what full volume stands for, from 0 to 1 on the same scale; every
+    /// volume is reduced in proportion, and keeps the number it is shown
+    /// with. This is not kept across restarts.
+    ///
+    /// Returns whether the caller has to run [`Self::glide_to_max_volume`].
+    pub async fn set_max_volume(&self, max: f64) -> bool {
+        #[allow(clippy::cast_possible_truncation)]
+        let max = Volume::saturating(max as f32).get();
+        let mut output = self.output.lock().await;
+        output.target = max;
+        !std::mem::replace(&mut output.gliding, true)
+    }
+
+    /// Approach the volume that [`Self::set_max_volume`] asked for, so that a
+    /// change during playback does not jump.
+    pub async fn glide_to_max_volume(&self) {
+        loop {
+            {
+                let mut output = self.output.lock().await;
+                let left = output.target - output.scale;
+                if left == 0.0 {
+                    output.gliding = false;
+                    return;
+                }
+                output.scale = if left.abs() <= GLIDE_STEP {
+                    output.target
+                } else {
+                    output.scale + GLIDE_STEP.copysign(left)
+                };
+                self.send_output(&output).await;
+            }
+            tokio::time::sleep(GLIDE_INTERVAL).await;
+        }
+    }
+
     async fn set_backend_master(&self, volume: Volume) {
+        let mut output = self.output.lock().await;
+        output.volume = Some(volume);
+        self.send_output(&output).await;
+    }
+
+    async fn send_output(&self, output: &Output) {
+        let Some(volume) = output.volume else { return };
+        let volume = Volume::saturating(volume.get() * output.scale);
         let mut backend = self.backend.lock().await;
         if let Err(err) = backend.set_master_volume(volume) {
             tracing::warn!(%err, "failed to set master volume");
@@ -1572,12 +1650,7 @@ impl<L: PluginLink> DaemonState<L> {
             let result = self.link.set_volume(&plugin, &source, effective).await;
             log_link_error(result, "set_volume", &source);
         } else if owns_volume {
-            {
-                let mut backend = self.backend.lock().await;
-                if let Err(err) = backend.set_master_volume(Volume::FULL) {
-                    tracing::warn!(%err, "failed to set unity master volume");
-                }
-            }
+            self.set_backend_master(Volume::FULL).await;
             let result = self.link.set_volume(&plugin, &source, effective).await;
             log_link_error(result, "set_volume", &source);
         } else {
@@ -3510,6 +3583,32 @@ mod tests {
             "jazz".to_owned(),
             25
         )));
+    }
+
+    #[tokio::test]
+    async fn a_maximum_reduces_every_volume_and_leaves_its_number() {
+        let h = Harness::new();
+        let heard = || h.master_volume.lock().unwrap().get();
+        h.state.set_volume(0.5).await;
+        assert!((heard() - 0.5).abs() < 1e-6);
+
+        assert!(h.state.set_max_volume(0.6).await);
+        // A change on the way is left to the glide that is running.
+        assert!(!h.state.set_max_volume(0.4).await);
+        h.state.glide_to_max_volume().await;
+        assert!((heard() - 0.2).abs() < 1e-6, "{}", heard());
+        assert!((h.state.volume().await - 0.5).abs() < 1e-6);
+        assert!((h.state.max_volume().await - 0.4).abs() < 1e-6);
+
+        h.state.set_volume(1.0).await;
+        assert!((heard() - 0.4).abs() < 1e-6);
+        h.state.set_muted(true).await;
+        assert!(heard() < 1e-6);
+        h.state.set_muted(false).await;
+
+        assert!(h.state.set_max_volume(7.0).await);
+        h.state.glide_to_max_volume().await;
+        assert!((heard() - 1.0).abs() < 1e-6);
     }
 
     #[tokio::test]

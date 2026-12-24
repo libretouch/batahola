@@ -247,6 +247,14 @@ pub trait Control {
     #[zbus(property)]
     fn set_bass(&self, bass: i32) -> zbus::Result<()>;
 
+    /// What full volume stands for, `0.0` to `1.0`. Every volume is reduced
+    /// in proportion and keeps its number, for a quieter speaker at night.
+    /// Not kept across restarts of the daemon.
+    #[zbus(property)]
+    fn max_volume(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn set_max_volume(&self, max: f64) -> zbus::Result<()>;
+
     /// Current transport status; see `batahola_core::PlaybackStatus`.
     #[zbus(property)]
     fn status(&self) -> zbus::Result<u8>;

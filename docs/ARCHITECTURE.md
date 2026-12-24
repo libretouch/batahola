@@ -143,6 +143,11 @@ Bass is a cut in whole steps from 0 to -9. A filter-chain in front of the sink
 the daemon sets the weights. Without such a filter the setting has no effect.
 See [`crates/batahola-daemon/src/bass.rs`](../crates/batahola-daemon/src/bass.rs).
 
+`MaxVolume` is the exception: it sets what full volume stands for, so that a
+control surface can make the speaker quieter for a while without changing the
+volume anyone sees. It belongs to whoever set it and starts at 1 again with the
+daemon.
+
 ### Multi-room is designed for, not built
 
 The sink being the graph driver gives a single local master clock, and every

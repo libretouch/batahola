@@ -695,6 +695,21 @@ impl ControlService {
         self.0.daemon.set_bass(bass).await;
     }
 
+    /// What full volume stands for, `0.0` to `1.0`. Every volume is reduced
+    /// in proportion and keeps its number. Not kept across restarts.
+    #[zbus(property)]
+    async fn max_volume(&self) -> f64 {
+        self.0.daemon.max_volume().await
+    }
+
+    #[zbus(property)]
+    async fn set_max_volume(&self, max: f64) {
+        if self.0.daemon.set_max_volume(max).await {
+            let app = self.0.clone();
+            tokio::spawn(async move { app.daemon.glide_to_max_volume().await });
+        }
+    }
+
     #[zbus(property)]
     async fn muted(&self) -> bool {
         self.0.daemon.muted().await
