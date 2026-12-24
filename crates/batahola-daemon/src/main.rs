@@ -187,8 +187,14 @@ fn report(config: &DaemonConfig, sink_rate: batahola_core::SampleRate) -> anyhow
     println!("routing:");
     println!("  policy      {:?}", routing.policy);
     println!(
-        "  crossfade   {} ms, {:?}",
-        routing.crossfade.duration_ms, routing.crossfade.curve
+        "  crossfade   {} ms, {:?}{}",
+        routing.crossfade.duration_ms,
+        routing.crossfade.curve,
+        if routing.overlap {
+            ""
+        } else {
+            ", one after the other"
+        }
     );
     if routing.policy == config::RoutingPolicy::Priority {
         println!("  default priority   {}", routing.default_priority);

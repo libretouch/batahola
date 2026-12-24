@@ -79,6 +79,14 @@ impl FadeDriver {
         self.ramps.is_empty()
     }
 
+    /// Whether a node other than `node` is still fading out.
+    #[must_use]
+    pub fn is_another_fading_out(&self, node: NodeId) -> bool {
+        self.ramps
+            .iter()
+            .any(|(id, ramp)| *id != node.0 && matches!(ramp, Ramp::Out { .. }))
+    }
+
     /// Start `node` fading in from silence.
     ///
     /// An instant crossfade applies the endpoint gain immediately rather than

@@ -9,9 +9,12 @@
 //! differently) gets a fresh node rather than an attempt to renegotiate a
 //! connected stream.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use batahola_core::{Error, Result, SourceId};
@@ -25,6 +28,12 @@ use crate::{
     ring::{self, Samples},
     settings::Settings,
 };
+
+/// How long a station takes to fade out when it is stopped or replaced.
+const FADE_OUT: Duration = Duration::from_millis(300);
+
+/// How long what left the ring may still be on its way to the speaker.
+const PLAYED: Duration = Duration::from_millis(50);
 
 fn decode_settings(settings: &Settings) -> DecodeSettings {
     DecodeSettings {
@@ -97,6 +106,45 @@ async fn report_metadata(context: &PluginContext, source: &SourceId, station: &S
     }
 }
 
+/// A station that is ready to play and that nobody hears yet. Dropping it
+/// leaves nothing behind.
+#[derive(Debug)]
+pub struct Prepared {
+    playback: playback::PlaybackNode,
+    node_id: u32,
+    ring: Samples,
+    decoding: Decoding,
+    format: decode::Format,
+    station: Station,
+}
+
+impl Prepared {
+    /// Connect to `station`, begin decoding, and create the PipeWire node for
+    /// its actual format.
+    pub async fn new(station: Station, settings: &Settings) -> Result<Self> {
+        let ring = ring::new_ring();
+        let (format, decoding) = probe(&station, settings, &ring).await?;
+
+        let node_name = format!("batahola-http-stream-{}", station.id.replace(':', "-"));
+        let ring_for_thread = Arc::clone(&ring);
+        let (playback, node_id) = tokio::task::spawn_blocking(move || {
+            playback::PlaybackNode::spawn(node_name, format, ring_for_thread)
+        })
+        .await
+        .map_err(|err| Error::Audio(format!("playback thread panicked: {err}")))?
+        .map_err(|err| Error::Audio(format!("starting playback: {err}")))?;
+
+        Ok(Self {
+            playback,
+            node_id,
+            ring,
+            decoding,
+            format,
+            station,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Session {
     /// Never read directly: kept alive so the PipeWire node stays up for
@@ -107,60 +155,57 @@ pub struct Session {
     ring: Samples,
     decode_settings: DecodeSettings,
     decoding: Decoding,
+    format: decode::Format,
     pub station: Station,
 }
 
 impl Session {
-    /// Claim the audio path: create the PipeWire node for `station`'s actual
-    /// format, announce it, and begin decoding.
+    /// Claim the audio path for the station in `prepared`.
+    ///
+    /// `previous` plays until now and fades out first: the daemon replaces a
+    /// node of the same source at once, which clicks.
     pub async fn start(
         context: &PluginContext,
         source: &SourceId,
-        display_name: &str,
-        station: Station,
         settings: &Settings,
+        prepared: Prepared,
+        previous: Option<&Self>,
     ) -> Result<Self> {
-        let ring = ring::new_ring();
-        let (format, decoding) = probe(&station, settings, &ring).await?;
+        if let Some(previous) = previous {
+            tokio::time::sleep(previous.stop_decode() + PLAYED).await;
+        }
 
         // Must happen before `announce_node`: the daemon reads the
         // descriptor's format at that point to decide how to resample this
         // node into the graph — see `attach_and_fade_in` in
         // `batahola-daemon`.
-        apply_format(context, display_name, format).await?;
-
-        let node_name = format!("batahola-http-stream-{}", station.id.replace(':', "-"));
-        let ring_for_thread = Arc::clone(&ring);
-        let (playback_node, node_id) = tokio::task::spawn_blocking(move || {
-            playback::PlaybackNode::spawn(node_name, format, ring_for_thread)
-        })
-        .await
-        .map_err(|err| Error::Audio(format!("playback thread panicked: {err}")))?
-        .map_err(|err| Error::Audio(format!("starting playback: {err}")))?;
-
+        apply_format(context, &settings.display_name, prepared.format).await?;
         context
-            .announce_node(source, node_id)
+            .announce_node(source, prepared.node_id)
             .await
             .map_err(|err| Error::Audio(format!("announcing the node: {err}")))?;
 
-        report_metadata(context, source, &station).await;
+        report_metadata(context, source, &prepared.station).await;
 
         Ok(Self {
-            playback: playback_node,
-            ring,
+            playback: prepared.playback,
+            ring: prepared.ring,
             decode_settings: decode_settings(settings),
-            decoding,
-            station,
+            decoding: prepared.decoding,
+            format: prepared.format,
+            station: prepared.station,
         })
     }
 
     /// Stop feeding the node without tearing it down, so a following
     /// [`Self::resume`] does not need to recreate the PipeWire node —
     /// `Control1.Stop`'s contract, see the module docs.
-    pub fn stop_decode(&self) {
+    ///
+    /// What is buffered would play on for seconds, so it is faded out. Returns
+    /// how long that takes.
+    pub fn stop_decode(&self) -> Duration {
         self.decoding.stop();
-        // What is buffered would play on for seconds.
-        self.clear();
+        ring::fade_out(&self.ring, FADE_OUT, self.format.rate, self.format.channels)
     }
 
     /// Whether [`Self::stop_decode`] was the last thing asked of it.

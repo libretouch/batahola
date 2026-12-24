@@ -201,6 +201,12 @@ pub struct RoutingConfig {
     /// from silence.
     pub crossfade: CrossfadeConfig,
 
+    /// Whether a source fades in while the one it replaces fades out.
+    ///
+    /// Both are decoded, converted and mixed meanwhile. Off, the new one waits
+    /// until the old one is gone, for devices that cannot keep up with two.
+    pub overlap: bool,
+
     // --- Used only when `policy = "priority"` ---
     /// Priority for a plugin with no entry of its own.
     pub default_priority: u32,
@@ -227,6 +233,7 @@ impl Default for RoutingConfig {
         Self {
             policy: RoutingPolicy::default(),
             crossfade: CrossfadeConfig::default(),
+            overlap: true,
             default_priority: 50,
             source_priority: BTreeMap::new(),
             user_choice_bonus: 100,

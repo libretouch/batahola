@@ -21,6 +21,7 @@ use batahola_ipc::{
     wire::{ProtocolVersion, RegistrationReply},
 };
 use futures_util::StreamExt as _;
+use tokio::sync::Notify;
 use zbus::{Connection, connection, object_server::SignalEmitter};
 
 use crate::bass::BassStore;
@@ -146,6 +147,14 @@ impl PluginLink for BusPluginLink {
             .map_err(to_link_error)
     }
 
+    async fn position(&self, plugin: &PluginId, source: &SourceId) -> Result<u64, LinkError> {
+        self.proxy(plugin)
+            .await?
+            .position(source.as_str())
+            .await
+            .map_err(to_link_error)
+    }
+
     async fn load(
         &self,
         plugin: &PluginId,
@@ -255,6 +264,8 @@ type Daemon = DaemonState<BusPluginLink>;
 struct AppState {
     daemon: Arc<Daemon>,
     emitter: SignalEmitter<'static>,
+    /// Playback may have moved other than by going on.
+    moved: Arc<Notify>,
 }
 
 #[derive(Debug)]
@@ -343,6 +354,12 @@ async fn publish_changes(app: &AppState, before: Published) {
         && let Err(err) = control.metadata_changed(&app.emitter).await
     {
         tracing::debug!(%err, "failed to emit Metadata change");
+    }
+    if before.status != after.status
+        || before.active_source != after.active_source
+        || before.metadata != after.metadata
+    {
+        app.moved.notify_one();
     }
 }
 
@@ -522,6 +539,7 @@ impl ControlService {
 
     async fn seek(&self, position_us: u64) {
         self.0.daemon.control_seek(position_us).await;
+        self.0.moved.notify_one();
     }
 
     /// Activate a source and load an item within it — how a preset resolves.
@@ -677,6 +695,21 @@ impl ControlService {
         self.0.daemon.set_bass(bass).await;
     }
 
+    /// What full volume stands for, `0.0` to `1.0`. Every volume is reduced
+    /// in proportion and keeps its number. Not kept across restarts.
+    #[zbus(property)]
+    async fn max_volume(&self) -> f64 {
+        self.0.daemon.max_volume().await
+    }
+
+    #[zbus(property)]
+    async fn set_max_volume(&self, max: f64) {
+        if self.0.daemon.set_max_volume(max).await {
+            let app = self.0.clone();
+            tokio::spawn(async move { app.daemon.glide_to_max_volume().await });
+        }
+    }
+
     #[zbus(property)]
     async fn muted(&self) -> bool {
         self.0.daemon.muted().await
@@ -724,10 +757,8 @@ impl ControlService {
         cause: u8,
     ) -> zbus::Result<()>;
 
-    /// Emitted on every position update while playing. Not driven by this
-    /// workstream: nothing currently polls source position, so this signal is
-    /// declared for protocol completeness but never fired. A future plugin
-    /// that reports position would emit it from here.
+    /// Where playback is, for an item that has a length. Emitted by
+    /// [`report_position`]; in between it goes on by itself while playing.
     #[zbus(signal)]
     async fn position_changed(
         signal_emitter: &SignalEmitter<'_>,
@@ -837,6 +868,44 @@ async fn tick_node_matches(app: AppState) {
     }
 }
 
+/// How often to say where playback is while it just goes on. It corrects what
+/// control surfaces make of the time, and is how they learn that someone
+/// moved on a phone, which sends no word of it.
+const POSITION_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long after a change to look again: a phone announces the next track
+/// before it says where in it it is.
+const POSITION_SETTLED: Duration = Duration::from_secs(1);
+
+/// Emit `PositionChanged` when playback starts, stops or moves, and now and
+/// then while it goes on.
+async fn report_position(app: AppState) {
+    let mut again = None;
+    loop {
+        let changed = tokio::select! {
+            () = app.moved.notified() => true,
+            () = async {
+                match again {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending().await,
+                }
+            } => false,
+        };
+        let position = app.daemon.position().await;
+        if let Some(position_us) = position
+            && let Err(err) = ControlService::position_changed(&app.emitter, position_us).await
+        {
+            tracing::debug!(%err, "failed to emit PositionChanged");
+        }
+        again = if changed {
+            Some(POSITION_SETTLED)
+        } else {
+            (position.is_some() && app.daemon.status().await == PlaybackStatus::Playing)
+                .then_some(POSITION_INTERVAL)
+        };
+    }
+}
+
 /// Open the bus named by [`DEFAULT_BUS_ADDRESS_ENV`], or the session bus.
 async fn connect() -> anyhow::Result<Connection> {
     let address = std::env::var(DEFAULT_BUS_ADDRESS_ENV).ok();
@@ -882,7 +951,8 @@ pub(crate) async fn serve(
     tracing::info!(volume = startup.get(), "starting volume");
     let mut daemon = DaemonState::new(registry, backend, link, config.routing.crossfade.curve)
         .with_startup_volume(startup)
-        .with_source_volume_rendered(config.volume.render_source_volume);
+        .with_source_volume_rendered(config.volume.render_source_volume)
+        .with_overlap(config.routing.overlap);
     if let Some(store) = store {
         daemon = daemon.with_volume_store(store);
     }
@@ -893,7 +963,11 @@ pub(crate) async fn serve(
     daemon.apply_master_volume().await;
     daemon.apply_bass().await;
     let emitter = SignalEmitter::new(&connection, DAEMON_OBJECT_PATH)?.into_owned();
-    let app = AppState { daemon, emitter };
+    let app = AppState {
+        daemon,
+        emitter,
+        moved: Arc::default(),
+    };
 
     connection
         .object_server()
@@ -911,6 +985,7 @@ pub(crate) async fn serve(
     tokio::spawn(watch_liveness(connection.clone(), app.clone()));
     tokio::spawn(tick_fades(app.clone()));
     tokio::spawn(tick_node_matches(app.clone()));
+    tokio::spawn(report_position(app.clone()));
 
     tracing::info!(bus = DAEMON_BUS_NAME, "daemon ready");
     shutdown_signal().await;

@@ -224,8 +224,8 @@ This also makes presets usable end to end: browse to find an item, then
 
 ### Minor
 
-- **`PositionChanged` is declared but nothing drives it.** A display showing
-  track progress needs it. Already a known gap.
+- **`PositionChanged`** — done. The daemon asks the active source when
+  something changes and every five seconds while it plays.
 - **Volume curve and maximum.** An appliance usually wants a perceptual curve
   and a safety ceiling. `Volume::adjust` exists in core but is not exposed;
   libretouch-ctrl can compute steps itself, so this is a convenience, not a

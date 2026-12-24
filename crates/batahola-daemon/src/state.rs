@@ -18,7 +18,7 @@
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicUsize, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -65,6 +65,8 @@ pub trait PluginLink: std::fmt::Debug + Send + Sync {
         source: &SourceId,
         position_us: u64,
     ) -> Result<(), LinkError>;
+    /// Where playback is within the loaded item, in microseconds.
+    async fn position(&self, plugin: &PluginId, source: &SourceId) -> Result<u64, LinkError>;
     /// Load a specific item within a source. Used by presets, where a control
     /// surface names both the source and what to play from it.
     async fn load(
@@ -163,6 +165,10 @@ impl<T: PluginLink + ?Sized> PluginLink for std::sync::Arc<T> {
         position_us: u64,
     ) -> Result<(), LinkError> {
         (**self).seek(plugin, source, position_us).await
+    }
+
+    async fn position(&self, plugin: &PluginId, source: &SourceId) -> Result<u64, LinkError> {
+        (**self).position(plugin, source).await
     }
 
     async fn load(
@@ -289,6 +295,9 @@ pub enum RegisterError {
     ProtocolMismatch,
 }
 
+/// How long a source may take to say where it is.
+const POSITION_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// State published on `Control1`, kept separately from [`Registry`] because it
 /// mixes things the registry does not track (volume, mute, metadata) with a
 /// copy of things it does (the active source), refreshed whenever the
@@ -312,6 +321,33 @@ impl Published {
         }
     }
 }
+
+/// What the speaker is set to.
+#[derive(Debug)]
+struct Output {
+    /// The volume asked for, once there is one.
+    volume: Option<Volume>,
+    /// The part of it that is heard, on its way to `target`.
+    scale: f32,
+    /// What full volume stands for; see [`DaemonState::set_max_volume`].
+    target: f32,
+    gliding: bool,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            volume: None,
+            scale: 1.0,
+            target: 1.0,
+            gliding: false,
+        }
+    }
+}
+
+/// How a new [`Output::target`] is approached: the whole range takes 2 s.
+const GLIDE_STEP: f32 = 0.025;
+const GLIDE_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 50 });
 
 /// Everything the two bus interfaces need, guarded by its own lock so a
 /// handler only ever holds the one mutex its current step requires.
@@ -364,8 +400,12 @@ pub struct DaemonState<L: PluginLink> {
     bass: Mutex<i32>,
     /// Where `bass` survives restarts; `None` keeps it in memory only.
     bass_store: Option<BassStore>,
+    /// See [`Output`].
+    output: Mutex<Output>,
     /// See `VolumeConfig::render_source_volume`.
     render_source_volume: bool,
+    /// See `RoutingConfig::overlap`.
+    overlap: bool,
     link: L,
     /// Ramp shape for every transition. Configurable per plugin only in
     /// duration, never in curve — see `DaemonConfig::crossfade_for`.
@@ -397,7 +437,9 @@ impl<L: PluginLink> DaemonState<L> {
             volume_store: None,
             bass: Mutex::new(bass::BASS_MAX),
             bass_store: None,
+            output: Mutex::new(Output::default()),
             render_source_volume: false,
+            overlap: true,
             link,
             curve,
         }
@@ -433,6 +475,13 @@ impl<L: PluginLink> DaemonState<L> {
     #[must_use]
     pub fn with_source_volume_rendered(mut self, render: bool) -> Self {
         self.render_source_volume = render;
+        self
+    }
+
+    /// See `RoutingConfig::overlap`.
+    #[must_use]
+    pub fn with_overlap(mut self, overlap: bool) -> Self {
+        self.overlap = overlap;
         self
     }
 
@@ -613,12 +662,52 @@ impl<L: PluginLink> DaemonState<L> {
         }
     }
 
+    /// Let go of nodes that have left the graph, and look for the ones that
+    /// took their place.
+    ///
+    /// A phone's node goes when it pauses and comes back when it plays, often
+    /// with the same id. Held on to, the new one would pass for attached and
+    /// stay silent.
+    async fn forget_vanished_nodes(&self) {
+        let vanished = { self.backend.lock().await.take_vanished() };
+        for (node, reused) in vanished {
+            let attached = {
+                let streams = self.streams.lock().await;
+                streams
+                    .iter()
+                    .find(|(_, handle)| handle.node == node)
+                    .map(|(source, _)| source.clone())
+            };
+            if let Some(source) = attached {
+                tracing::debug!(%source, node = node.0, "the attached node is gone");
+                self.detach_now(&source).await;
+            }
+
+            let Some(source) = ({ self.registry.lock().await.clear_node(node.0) }) else {
+                continue;
+            };
+            let query = { self.node_matches.lock().await.get(&source).cloned() };
+            let next = match query {
+                // Finding nothing leaves the query with the backend, for
+                // `take_newly_matched`.
+                Some(query) => self.backend.lock().await.resolve_node(&query),
+                // Its plugin has announced the node that has the id now.
+                None => reused.then_some(node),
+            };
+            if let Some(next) = next {
+                self.announce_node("", source.as_str(), next.0).await;
+            }
+        }
+    }
+
     /// Attach any registered match that has since found its node.
     ///
     /// Polled by the service tick. This is the path a phone connecting after
     /// its source was announced takes, and the reason `announce_node_match`
     /// finding nothing is not a failure.
     pub async fn poll_node_matches(&self) {
+        self.forget_vanished_nodes().await;
+
         let newly = { self.backend.lock().await.take_newly_matched() };
         for (query, node) in newly {
             // Map the query back to whichever source registered it.
@@ -1013,6 +1102,25 @@ impl<L: PluginLink> DaemonState<L> {
         }
     }
 
+    /// Where the active source is within what it plays, in microseconds.
+    /// `None` if there is nothing with a length, or the plugin does not say.
+    pub async fn position(&self) -> Option<u64> {
+        self.published.lock().await.metadata.duration?;
+        let (plugin, source) = self.active_plugin_and_source().await?;
+        let asked = self.link.position(&plugin, &source);
+        match tokio::time::timeout(POSITION_TIMEOUT, asked).await {
+            Ok(Ok(position_us)) => Some(position_us),
+            Ok(Err(err)) => {
+                tracing::debug!(%err, %source, "the source does not say its position");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(%source, "no answer about the position");
+                None
+            }
+        }
+    }
+
     #[must_use]
     pub async fn volume(&self) -> f64 {
         f64::from(self.published.lock().await.volume.get())
@@ -1098,7 +1206,55 @@ impl<L: PluginLink> DaemonState<L> {
         }
     }
 
+    #[must_use]
+    pub async fn max_volume(&self) -> f64 {
+        f64::from(self.output.lock().await.target)
+    }
+
+    /// Set what full volume stands for, from 0 to 1 on the same scale; every
+    /// volume is reduced in proportion, and keeps the number it is shown
+    /// with. This is not kept across restarts.
+    ///
+    /// Returns whether the caller has to run [`Self::glide_to_max_volume`].
+    pub async fn set_max_volume(&self, max: f64) -> bool {
+        #[allow(clippy::cast_possible_truncation)]
+        let max = Volume::saturating(max as f32).get();
+        let mut output = self.output.lock().await;
+        output.target = max;
+        !std::mem::replace(&mut output.gliding, true)
+    }
+
+    /// Approach the volume that [`Self::set_max_volume`] asked for, so that a
+    /// change during playback does not jump.
+    pub async fn glide_to_max_volume(&self) {
+        loop {
+            {
+                let mut output = self.output.lock().await;
+                let left = output.target - output.scale;
+                if left == 0.0 {
+                    output.gliding = false;
+                    return;
+                }
+                output.scale = if left.abs() <= GLIDE_STEP {
+                    output.target
+                } else {
+                    output.scale + GLIDE_STEP.copysign(left)
+                };
+                self.send_output(&output).await;
+            }
+            tokio::time::sleep(GLIDE_INTERVAL).await;
+        }
+    }
+
     async fn set_backend_master(&self, volume: Volume) {
+        let mut output = self.output.lock().await;
+        output.volume = Some(volume);
+        self.send_output(&output).await;
+    }
+
+    async fn send_output(&self, output: &Output) {
+        let Some(volume) = output.volume else { return };
+        let volume = Volume::saturating(volume.get() * output.scale);
         let mut backend = self.backend.lock().await;
         if let Err(err) = backend.set_master_volume(volume) {
             tracing::warn!(%err, "failed to set master volume");
@@ -1264,21 +1420,24 @@ impl<L: PluginLink> DaemonState<L> {
     /// plugin still has to hear that it lost the path: it would otherwise go
     /// on as if it held it, and never ask for it again.
     async fn begin_stop(&self, source: &SourceId, now: Instant, pause: bool) {
-        let handle = { self.streams.lock().await.remove(source) };
-        let Some(plugin) = ({
-            self.registry
-                .lock()
-                .await
+        let entry = {
+            let registry = self.registry.lock().await;
+            registry
                 .source(source)
-                .map(|e| e.plugin.clone())
-        }) else {
+                .map(|entry| (entry.plugin.clone(), registry.crossfade(source)))
+        };
+        // The driver stays locked from here until the ramp is in it, so
+        // `is_handing_over` never finds the source in neither place.
+        let mut fade = self.fade.lock().await;
+        let handle = { self.streams.lock().await.remove(source) };
+        let Some((plugin, duration)) = entry else {
             return;
         };
         let Some(handle) = handle else {
+            drop(fade);
             self.release_plugin(&plugin, source, pause).await;
             return;
         };
-        let duration = { self.registry.lock().await.crossfade(source) };
 
         let config = CrossfadeConfig {
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
@@ -1292,7 +1451,6 @@ impl<L: PluginLink> DaemonState<L> {
         };
 
         let immediate = {
-            let mut fade = self.fade.lock().await;
             let mut backend = self.backend.lock().await;
             let immediate = fade.fade_out(handle.node, config, now, completion, &mut **backend);
             if immediate.is_some() {
@@ -1303,9 +1461,25 @@ impl<L: PluginLink> DaemonState<L> {
             self.fade_wake.notify_one();
             immediate
         };
+        drop(fade);
         if let Some(completion) = immediate {
             self.run_completion(completion).await;
         }
+    }
+
+    /// Whether a source other than `source`, at `node`, still holds the path
+    /// it has lost.
+    async fn is_handing_over(&self, source: &SourceId, node: NodeId) -> bool {
+        let audible = { self.registry.lock().await.audible() };
+        let fade = self.fade.lock().await;
+        fade.is_another_fading_out(node)
+            || self.completions_in_flight.load(Ordering::SeqCst) > 0
+            || self
+                .streams
+                .lock()
+                .await
+                .keys()
+                .any(|other| other != source && !audible.contains(other))
     }
 
     /// Attach a newly-announced node and start its fade-in.
@@ -1345,6 +1519,12 @@ impl<L: PluginLink> DaemonState<L> {
             // the graph with nothing tracking them.
             Some(_) => self.detach_now(source).await,
             None => {}
+        }
+
+        if !self.overlap && self.is_handing_over(source, node).await {
+            // Not attached yet, so `poll_node_matches` comes back to it.
+            tracing::debug!(%source, "waiting for the source before it to fade out");
+            return;
         }
 
         let handle = {
@@ -1470,12 +1650,7 @@ impl<L: PluginLink> DaemonState<L> {
             let result = self.link.set_volume(&plugin, &source, effective).await;
             log_link_error(result, "set_volume", &source);
         } else if owns_volume {
-            {
-                let mut backend = self.backend.lock().await;
-                if let Err(err) = backend.set_master_volume(Volume::FULL) {
-                    tracing::warn!(%err, "failed to set unity master volume");
-                }
-            }
+            self.set_backend_master(Volume::FULL).await;
             let result = self.link.set_volume(&plugin, &source, effective).await;
             log_link_error(result, "set_volume", &source);
         } else {
@@ -1553,6 +1728,8 @@ mod tests {
         refuse_volume: std::sync::atomic::AtomicBool,
         /// Make `activate` fail, standing in for a radio without a station.
         refuse_activation: std::sync::atomic::AtomicBool,
+        /// What every source answers when asked for its position.
+        position: StdMutex<Option<u64>>,
     }
 
     impl FakeLink {
@@ -1621,6 +1798,11 @@ mod tests {
         ) -> Result<(), LinkError> {
             self.push(Event::Seek(plugin.clone(), source.clone(), position_us));
             Ok(())
+        }
+
+        async fn position(&self, _: &PluginId, _: &SourceId) -> Result<u64, LinkError> {
+            let position = *self.position.lock().unwrap();
+            position.ok_or_else(|| LinkError::failed("no position"))
         }
 
         async fn load(
@@ -1752,6 +1934,8 @@ mod tests {
         /// Node ids this fake graph "contains", by the properties that name
         /// them — stands in for the PipeWire registry.
         graph: FakeGraph,
+        /// Nodes taken out of the graph and not reported yet.
+        vanished: Arc<StdMutex<Vec<u32>>>,
         /// Queries that found nothing, awaiting a node appearing later.
         pending: Arc<StdMutex<Vec<BTreeMap<String, String>>>>,
         /// Number of upcoming attach calls that should fail, modelling a
@@ -1766,6 +1950,14 @@ mod tests {
     }
 
     impl AudioBackend for SpyBackend {
+        fn take_vanished(&self) -> Vec<(NodeId, bool)> {
+            let graph = self.graph.lock().unwrap();
+            std::mem::take(&mut *self.vanished.lock().unwrap())
+                .into_iter()
+                .map(|id| (NodeId(id), graph.iter().any(|(_, other)| *other == id)))
+                .collect()
+        }
+
         fn sink_rate(&self) -> batahola_core::SampleRate {
             self.inner.sink_rate()
         }
@@ -1876,6 +2068,8 @@ mod tests {
         master_volume: Arc<StdMutex<Volume>>,
         /// The fake PipeWire graph, so a test can make a node appear.
         graph: FakeGraph,
+        /// Nodes taken out of the graph and not reported yet.
+        vanished: Arc<StdMutex<Vec<u32>>>,
         attach_failures: Arc<StdMutex<usize>>,
         /// Nodes the backend was asked to attach, in order.
         attaches: Arc<StdMutex<Vec<NodeId>>>,
@@ -1939,10 +2133,12 @@ mod tests {
             let attach_failures = Arc::new(StdMutex::new(0));
             let attaches = Arc::new(StdMutex::new(Vec::new()));
             let filter_controls = Arc::new(StdMutex::new(Vec::new()));
+            let vanished: Arc<StdMutex<Vec<u32>>> = Arc::default();
             let backend: Box<dyn AudioBackend> = Box::new(SpyBackend {
                 inner: NullBackend::new(&SinkConfig::default()).unwrap(),
                 master_volume: master_volume.clone(),
                 graph: graph.clone(),
+                vanished: vanished.clone(),
                 pending: Arc::new(StdMutex::new(Vec::new())),
                 attach_failures: attach_failures.clone(),
                 attaches: attaches.clone(),
@@ -1958,6 +2154,7 @@ mod tests {
                 link,
                 master_volume,
                 graph,
+                vanished,
                 attach_failures,
                 attaches,
                 filter_controls,
@@ -2006,6 +2203,12 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
             self.graph.lock().unwrap().push((props, node_id));
+        }
+
+        /// Take a node out of the fake graph, as BlueZ does on pause.
+        fn remove_node(&self, node_id: u32) {
+            self.graph.lock().unwrap().retain(|(_, id)| *id != node_id);
+            self.vanished.lock().unwrap().push(node_id);
         }
 
         fn fail_next_attach(&self) {
@@ -2426,6 +2629,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_something_with_a_length_has_a_position() {
+        let h = Harness::new();
+        *h.link.position.lock().unwrap() = Some(42_000_000);
+        assert_eq!(h.state.position().await, None, "nothing is active");
+
+        h.state.activate_source("bt0").await.unwrap();
+        let live = TrackMetadata::default();
+        h.state.report_metadata("bt0", live.clone()).await;
+        assert_eq!(h.state.position().await, None, "a stream");
+
+        let track = TrackMetadata {
+            duration: Some(Duration::from_mins(3)),
+            ..live
+        };
+        h.state.report_metadata("bt0", track).await;
+        assert_eq!(h.state.position().await, Some(42_000_000));
+
+        *h.link.position.lock().unwrap() = None;
+        assert_eq!(h.state.position().await, None, "the plugin does not know");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_comes_back_with_the_same_id_is_attached_again() {
+        const PHONE: &[(&str, &str)] = &[("api.bluez5.address", "AA:BB:CC:DD:EE:FF")];
+        let harness = Harness::new();
+        let query: BTreeMap<String, String> = PHONE
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        harness.add_node(PHONE, 7);
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .announce_node_match("bluetooth", "bt0", query)
+            .await;
+        assert_eq!(harness.attaches(), vec![7]);
+
+        // Paused for a while.
+        harness.remove_node(7);
+        harness.state.poll_node_matches().await;
+        assert!(!harness.is_attached("bt0").await);
+        assert_eq!(harness.node_of("bt0").await, None);
+        harness.add_node(PHONE, 7);
+        harness.state.poll_node_matches().await;
+        assert!(harness.is_attached("bt0").await);
+        assert_eq!(harness.attaches(), vec![7, 7]);
+
+        // Back before anyone looked.
+        harness.remove_node(7);
+        harness.add_node(PHONE, 7);
+        harness.state.poll_node_matches().await;
+        harness.state.poll_node_matches().await;
+        assert!(harness.is_attached("bt0").await);
+        assert_eq!(harness.attaches(), vec![7, 7, 7]);
+    }
+
+    #[tokio::test]
+    async fn an_announced_node_is_forgotten_only_if_its_id_is_free() {
+        let harness = Harness::new();
+        harness.state.activate_source("cast0").await.unwrap();
+        harness.add_node(&[("node.name", "cast")], 3);
+        harness.announce("cast", "cast0", 3).await;
+
+        harness.remove_node(3);
+        harness.add_node(&[("node.name", "cast")], 3);
+        harness.state.poll_node_matches().await;
+        assert!(harness.is_attached("cast0").await);
+
+        harness.remove_node(3);
+        harness.state.poll_node_matches().await;
+        assert!(!harness.is_attached("cast0").await);
+        assert_eq!(harness.node_of("cast0").await, None);
+    }
+
+    #[tokio::test]
     async fn a_match_resolved_twice_attaches_its_node_only_once() {
         // The ordering a connecting phone actually produces. The plugin
         // announces before BlueZ has created the node, which leaves the query
@@ -2628,6 +2906,51 @@ mod tests {
                 SourceId::new("cast0")
             )),
             "deactivate must wait for the fade-out to finish: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_overlap_a_source_waits_until_the_one_before_it_is_gone() {
+        let mut h = Harness::new();
+        h.state = h.state.with_overlap(false);
+        h.state.activate_source("cast0").await.unwrap();
+        h.announce("cast", "cast0", 1).await;
+        let attached = |h: &Harness| h.attaches.lock().unwrap().clone();
+        assert_eq!(attached(&h), [NodeId(1)]);
+
+        h.state.activate_source("bt0").await.unwrap();
+        h.announce("bluetooth", "bt0", 2).await;
+        h.state.poll_node_matches().await;
+        assert_eq!(attached(&h), [NodeId(1)], "cast0 is still fading out");
+
+        h.state
+            .tick_fades_at(Instant::now() + Duration::from_mins(1))
+            .await;
+        h.state.poll_node_matches().await;
+        assert_eq!(attached(&h), [NodeId(1), NodeId(2)]);
+    }
+
+    #[tokio::test]
+    async fn without_overlap_a_source_chosen_again_does_not_wait_for_itself() {
+        let mut h = Harness::new();
+        h.state = h.state.with_overlap(false);
+        h.state.activate_source("cast0").await.unwrap();
+        h.announce("cast", "cast0", 1).await;
+        h.state.activate_source("bt0").await.unwrap();
+        h.announce("bluetooth", "bt0", 2).await;
+
+        h.state.activate_source("cast0").await.unwrap();
+        h.state.poll_node_matches().await;
+        h.link.events.lock().unwrap().clear();
+        h.state
+            .tick_fades_at(Instant::now() + Duration::from_mins(1))
+            .await;
+
+        assert_eq!(*h.attaches.lock().unwrap(), [NodeId(1), NodeId(1)]);
+        assert!(
+            h.link.events().is_empty(),
+            "the fade-out must not take the path from it: {:?}",
+            h.link.events()
         );
     }
 
@@ -3260,6 +3583,32 @@ mod tests {
             "jazz".to_owned(),
             25
         )));
+    }
+
+    #[tokio::test]
+    async fn a_maximum_reduces_every_volume_and_leaves_its_number() {
+        let h = Harness::new();
+        let heard = || h.master_volume.lock().unwrap().get();
+        h.state.set_volume(0.5).await;
+        assert!((heard() - 0.5).abs() < 1e-6);
+
+        assert!(h.state.set_max_volume(0.6).await);
+        // A change on the way is left to the glide that is running.
+        assert!(!h.state.set_max_volume(0.4).await);
+        h.state.glide_to_max_volume().await;
+        assert!((heard() - 0.2).abs() < 1e-6, "{}", heard());
+        assert!((h.state.volume().await - 0.5).abs() < 1e-6);
+        assert!((h.state.max_volume().await - 0.4).abs() < 1e-6);
+
+        h.state.set_volume(1.0).await;
+        assert!((heard() - 0.4).abs() < 1e-6);
+        h.state.set_muted(true).await;
+        assert!(heard() < 1e-6);
+        h.state.set_muted(false).await;
+
+        assert!(h.state.set_max_volume(7.0).await);
+        h.state.glide_to_max_volume().await;
+        assert!((heard() - 1.0).abs() < 1e-6);
     }
 
     #[tokio::test]

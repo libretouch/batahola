@@ -247,6 +247,14 @@ pub trait Control {
     #[zbus(property)]
     fn set_bass(&self, bass: i32) -> zbus::Result<()>;
 
+    /// What full volume stands for, `0.0` to `1.0`. Every volume is reduced
+    /// in proportion and keeps its number, for a quieter speaker at night.
+    /// Not kept across restarts of the daemon.
+    #[zbus(property)]
+    fn max_volume(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn set_max_volume(&self, max: f64) -> zbus::Result<()>;
+
     /// Current transport status; see `batahola_core::PlaybackStatus`.
     #[zbus(property)]
     fn status(&self) -> zbus::Result<u8>;
@@ -275,7 +283,8 @@ pub trait Control {
     #[zbus(signal)]
     fn source_activated(&self, source_id: &str, cause: u8) -> zbus::Result<()>;
 
-    /// Emitted on every position update while playing.
+    /// Where playback is, for an item that has a length: when it starts,
+    /// stops or moves, and every few seconds while playing.
     ///
     /// Position is deliberately *not* a property: it changes continuously, and
     /// `PropertiesChanged` traffic at that rate is wasteful. Control surfaces
