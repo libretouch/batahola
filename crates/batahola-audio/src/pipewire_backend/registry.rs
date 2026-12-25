@@ -59,9 +59,24 @@ impl NodeRegistry {
     }
 
     /// Forget a node that left the registry.
+    ///
+    /// A query it answered that nobody has picked up yet goes to another node
+    /// that answers it, or waits for one again. Reported with a node that is
+    /// gone, it would be used up, and the next node would go unnoticed.
     pub fn remove_node(&mut self, id: u32) {
-        if self.nodes.remove(&id).is_some() {
-            self.vanished.insert(id);
+        if self.nodes.remove(&id).is_none() {
+            return;
+        }
+        self.vanished.insert(id);
+
+        let (lost, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.newly_matched)
+            .into_iter()
+            .partition(|(_, node)| *node == id);
+        self.newly_matched = kept;
+        for (query, _) in lost {
+            if let Some(next) = self.resolve(&query) {
+                self.newly_matched.push((query, next));
+            }
         }
     }
 
@@ -211,6 +226,31 @@ mod tests {
 
         assert_eq!(registry.take_newly_matched().len(), 1);
         assert!(registry.take_newly_matched().is_empty());
+    }
+
+    #[test]
+    fn a_match_whose_node_left_before_it_was_taken_waits_for_the_next() {
+        let mut registry = NodeRegistry::new();
+        let query = props(&[("api.bluez5.address", "AA")]);
+        assert_eq!(registry.resolve(&query), None);
+
+        registry.add_node(60, query.clone());
+        registry.remove_node(60);
+        assert!(registry.take_newly_matched().is_empty());
+        registry.add_node(61, query.clone());
+        assert_eq!(registry.take_newly_matched(), vec![(query, 61)]);
+    }
+
+    #[test]
+    fn a_match_whose_node_left_goes_to_another_that_is_there() {
+        let mut registry = NodeRegistry::new();
+        let query = props(&[("api.bluez5.address", "AA")]);
+        assert_eq!(registry.resolve(&query), None);
+
+        registry.add_node(60, query.clone());
+        registry.add_node(61, query.clone());
+        registry.remove_node(60);
+        assert_eq!(registry.take_newly_matched(), vec![(query, 61)]);
     }
 
     #[test]
