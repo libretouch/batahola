@@ -21,10 +21,11 @@ use symphonia::core::{
         CodecParameters,
         audio::{AudioDecoder, AudioDecoderOptions},
     },
-    errors::Error as SymphoniaError,
-    formats::{FormatOptions, FormatReader, TrackType, probe::Hint},
-    io::{MediaSourceStream, MediaSourceStreamOptions, ReadOnlySource},
+    errors::{Error as SymphoniaError, SeekErrorKind},
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
+    io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions, ReadOnlySource},
     meta::MetadataOptions,
+    units::{Time, TimeBase},
 };
 
 use crate::ring::{self, Samples};
@@ -145,19 +146,23 @@ fn sleep_cancellable(delay: Duration, stop: &AtomicBool) {
     }
 }
 
-struct Session {
+/// Something that is being decoded.
+pub struct Session {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
-    format: Format,
+    time_base: Option<TimeBase>,
+    pub format: Format,
+    /// `None` for a live stream, or if the container does not say.
+    pub duration: Option<Duration>,
     /// The samples decoded while probing for `format`, not yet delivered.
-    first_samples: Vec<f32>,
+    pub first_samples: Vec<f32>,
 }
 
 /// Request `url`, following one playlist if that is what it turns out to be:
 /// the address a station publishes is often a `.m3u` or `.pls` file naming the
 /// stream.
-fn open(
+pub fn open(
     client: &reqwest::blocking::Client,
     url: &str,
 ) -> Result<reqwest::blocking::Response, Error> {
@@ -222,16 +227,20 @@ impl<R: std::io::Read> std::io::Read for Stoppable<R> {
     }
 }
 
+pub fn client(settings: &DecodeSettings) -> Result<reqwest::blocking::Client, Error> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(settings.connect_timeout)
+        .user_agent(settings.user_agent.clone())
+        .build()
+        .map_err(|err| Error::Audio(format!("building the HTTP client: {err}")))
+}
+
 fn connect_and_probe(
     url: &str,
     settings: &DecodeSettings,
     stop: &Arc<AtomicBool>,
 ) -> Result<Session, Error> {
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(settings.connect_timeout)
-        .user_agent(settings.user_agent.clone())
-        .build()
-        .map_err(|err| Error::Audio(format!("building the HTTP client: {err}")))?;
+    let client = client(settings)?;
 
     // Reading what is no longer wanted takes the processor from what plays.
     let stream = Stoppable {
@@ -239,68 +248,120 @@ fn connect_and_probe(
         stop: Arc::clone(stop),
     };
 
-    let mss = MediaSourceStream::new(
-        Box::new(ReadOnlySource::new(stream)),
-        MediaSourceStreamOptions::default(),
-    );
+    Session::open(Box::new(ReadOnlySource::new(stream)), url)
+}
 
-    let mut reader = symphonia::default::get_probe()
-        .probe(
-            &Hint::new(),
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|err| Error::Audio(format!("probing {url}: {err}")))?;
+impl Session {
+    /// Find out what `source`, which is at `url`, contains.
+    pub fn open(source: Box<dyn MediaSource>, url: &str) -> Result<Self, Error> {
+        let mut reader = symphonia::default::get_probe()
+            .probe(
+                &Hint::new(),
+                MediaSourceStream::new(source, MediaSourceStreamOptions::default()),
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .map_err(|err| Error::Audio(format!("probing {url}: {err}")))?;
 
-    let track = reader
-        .first_track_known_codec(TrackType::Audio)
-        .ok_or_else(|| Error::Audio(format!("{url}: no decodable audio track")))?;
-    let track_id = track.id;
-    let Some(CodecParameters::Audio(audio_params)) = track.codec_params.clone() else {
-        return Err(Error::Audio(format!(
-            "{url}: track has no audio codec parameters"
-        )));
-    };
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-        .map_err(|err| Error::Audio(format!("no decoder for {url}: {err}")))?;
+        let track = reader
+            .first_track_known_codec(TrackType::Audio)
+            .ok_or_else(|| Error::Audio(format!("{url}: no decodable audio track")))?;
+        let track_id = track.id;
+        let time_base = track.time_base;
+        let duration = track
+            .duration
+            .zip(time_base)
+            .and_then(|(duration, base)| to_std(base.calc_duration(duration)?));
+        let Some(CodecParameters::Audio(audio_params)) = track.codec_params.clone() else {
+            return Err(Error::Audio(format!(
+                "{url}: track has no audio codec parameters"
+            )));
+        };
+        let mut decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+            .map_err(|err| Error::Audio(format!("no decoder for {url}: {err}")))?;
 
-    // Some containers (MP3 chief among them) do not reliably report the
-    // sample rate in-band ahead of the data, so the format is learned from
-    // the first successfully decoded packet rather than from codec_params.
-    loop {
-        let packet = reader
-            .next_packet()
-            .map_err(|err| Error::Audio(format!("reading {url}: {err}")))?
-            .ok_or_else(|| Error::Audio(format!("{url}: stream ended before any audio decoded")))?;
-        if packet.track_id != track_id {
-            continue;
-        }
-        match decoder.decode(&packet) {
-            Ok(audio_buf) => {
-                let spec = audio_buf.spec().clone();
-                let format = Format {
-                    rate: spec.rate(),
-                    channels: output_channels(spec.channels().count()),
-                };
-                let mut interleaved = Vec::new();
-                audio_buf.copy_to_vec_interleaved(&mut interleaved);
-                let first_samples = downmix(&interleaved, spec.channels().count(), format.channels);
-                return Ok(Session {
-                    reader,
-                    decoder,
-                    track_id,
-                    format,
-                    first_samples,
-                });
+        // Some containers (MP3 chief among them) do not reliably report the
+        // sample rate in-band ahead of the data, so the format is learned from
+        // the first successfully decoded packet rather than from codec_params.
+        loop {
+            let packet = reader
+                .next_packet()
+                .map_err(|err| Error::Audio(format!("reading {url}: {err}")))?
+                .ok_or_else(|| {
+                    Error::Audio(format!("{url}: stream ended before any audio decoded"))
+                })?;
+            if packet.track_id != track_id {
+                continue;
             }
-            // A single corrupt packet is not fatal for a live stream; try
-            // the next one rather than aborting the whole connection.
-            Err(SymphoniaError::DecodeError(_)) => {}
-            Err(err) => return Err(Error::Audio(format!("decoding {url}: {err}"))),
+            match decoder.decode(&packet) {
+                Ok(audio_buf) => {
+                    let spec = audio_buf.spec().clone();
+                    let format = Format {
+                        rate: spec.rate(),
+                        channels: output_channels(spec.channels().count()),
+                    };
+                    let mut interleaved = Vec::new();
+                    audio_buf.copy_to_vec_interleaved(&mut interleaved);
+                    let first_samples =
+                        downmix(&interleaved, spec.channels().count(), format.channels);
+                    return Ok(Self {
+                        reader,
+                        decoder,
+                        track_id,
+                        time_base,
+                        format,
+                        duration,
+                        first_samples,
+                    });
+                }
+                // A single corrupt packet is not fatal for a live stream; try
+                // the next one rather than aborting the whole connection.
+                Err(SymphoniaError::DecodeError(_)) => {}
+                Err(err) => return Err(Error::Audio(format!("decoding {url}: {err}"))),
+            }
         }
     }
+
+    /// The next samples, none for a corrupt packet. `Ok(None)` at the end.
+    pub fn next_samples(&mut self) -> Result<Option<Vec<f32>>, SymphoniaError> {
+        let Some(packet) = self.reader.next_packet()? else {
+            return Ok(None);
+        };
+        if packet.track_id != self.track_id {
+            return Ok(Some(Vec::new()));
+        }
+        match self.decoder.decode(&packet) {
+            Ok(audio_buf) => {
+                let channels = audio_buf.spec().channels().count();
+                let mut interleaved = Vec::new();
+                audio_buf.copy_to_vec_interleaved(&mut interleaved);
+                Ok(Some(downmix(&interleaved, channels, self.format.channels)))
+            }
+            // A single corrupt packet is not fatal for a live stream.
+            Err(SymphoniaError::DecodeError(_)) => Ok(Some(Vec::new())),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Go on at `position`, or close to it. Returns where that is.
+    pub fn seek(&mut self, position: Duration) -> Result<Duration, SymphoniaError> {
+        let to = SeekTo::Time {
+            time: Time::try_from_secs_f64(position.as_secs_f64())
+                .ok_or(SymphoniaError::SeekError(SeekErrorKind::OutOfRange))?,
+            track_id: Some(self.track_id),
+        };
+        let seeked = self.reader.seek(SeekMode::Accurate, to)?;
+        self.decoder.reset();
+        Ok(self
+            .time_base
+            .and_then(|base| to_std(base.calc_time(seeked.actual_ts)?))
+            .unwrap_or(position))
+    }
+}
+
+fn to_std(time: Time) -> Option<Duration> {
+    Duration::try_from_secs_f64(time.as_secs_f64()).ok()
 }
 
 /// Decode packets until the stream ends, errors, or `stop` is set, pushing
@@ -308,24 +369,10 @@ fn connect_and_probe(
 fn decode_loop(session: &mut Session, ring: &Samples, capacity: usize, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
         // EOF or a transport error ends this attempt; the caller reconnects.
-        let Ok(Some(packet)) = session.reader.next_packet() else {
+        let Ok(Some(samples)) = session.next_samples() else {
             return;
         };
-        if packet.track_id != session.track_id {
-            continue;
-        }
-        match session.decoder.decode(&packet) {
-            Ok(audio_buf) => {
-                let channels = audio_buf.spec().channels().count();
-                let mut interleaved = Vec::new();
-                audio_buf.copy_to_vec_interleaved(&mut interleaved);
-                let samples = downmix(&interleaved, channels, session.format.channels);
-                ring::push_blocking(ring, &samples, capacity, stop);
-            }
-            // A single corrupt packet is not fatal for a live stream.
-            Err(SymphoniaError::DecodeError(_)) => {}
-            Err(_) => return,
-        }
+        ring::push_blocking(ring, &samples, capacity, stop);
     }
 }
 

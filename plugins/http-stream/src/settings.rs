@@ -23,6 +23,37 @@ pub struct StationConfig {
     pub genre: Option<String>,
 }
 
+/// The network renderer: other devices send what is to be played, over
+/// UPnP AV, also known as DLNA. It also plays from media servers.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RendererSettings {
+    /// UPnP knows no passwords: whoever is on the local network can play
+    /// something and change the volume.
+    pub enabled: bool,
+
+    /// What other devices call this one. Empty for the name the system has.
+    pub name: String,
+
+    /// Shown to the user in place of the source id.
+    pub display_name: String,
+
+    /// TCP port of the device description and control. Fixed because other
+    /// devices remember it.
+    pub port: u16,
+}
+
+impl Default for RendererSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            name: String::new(),
+            display_name: "DLNA".to_owned(),
+            port: 49494,
+        }
+    }
+}
+
 /// Loaded via [`batahola_plugin::PluginConfig::load_settings`]. A missing
 /// file must yield working defaults — see [`Default`]. An empty station list
 /// is a valid (if useless) default: this plugin does nothing until an
@@ -66,6 +97,8 @@ pub struct Settings {
     /// Sent as the `User-Agent` header. Some Icecast/Shoutcast servers block
     /// or deprioritise requests carrying a generic library default.
     pub user_agent: String,
+
+    pub renderer: RendererSettings,
 }
 
 impl Default for Settings {
@@ -82,6 +115,7 @@ impl Default for Settings {
                 "https://de1.api.radio-browser.info".to_owned(),
             ],
             user_agent: "Batahola/0.1".to_owned(),
+            renderer: RendererSettings::default(),
         }
     }
 }
@@ -117,6 +151,12 @@ mod tests {
             max_reconnect_delay_ms = 10000
             user_agent = "MyAppliance/1.0"
 
+            [renderer]
+            enabled = false
+            name = "Kitchen"
+            display_name = "Network"
+            port = 50000
+
             [[stations]]
             id = "radio6"
             name = "Example Radio Six"
@@ -137,6 +177,10 @@ mod tests {
         assert_eq!(settings.reconnect_delay_ms, 250);
         assert_eq!(settings.max_reconnect_delay_ms, 10_000);
         assert_eq!(settings.user_agent, "MyAppliance/1.0");
+        assert!(!settings.renderer.enabled);
+        assert_eq!(settings.renderer.name, "Kitchen");
+        assert_eq!(settings.renderer.display_name, "Network");
+        assert_eq!(settings.renderer.port, 50_000);
         assert_eq!(settings.stations.len(), 2);
         assert_eq!(settings.stations[0].id, "radio6");
         assert_eq!(settings.stations[0].genre.as_deref(), Some("Alternative"));

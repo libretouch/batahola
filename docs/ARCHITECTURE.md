@@ -184,6 +184,24 @@ example drop-ins — are in [`packaging/`](../packaging).
 `AnnounceNode` is the audio handshake: the plugin creates its own PipeWire node
 and reports the id, and the daemon links it in. No PCM crosses D-Bus.
 
+### The DLNA renderer is part of the HTTP streaming plugin
+
+Its source is separate, but not its process: it plays the same things in the
+same way as the radio, only on somebody else's request, and a second process
+would hold the decoders and the HTTP client in memory once more.
+
+The source also has a catalogue: the media servers on the network and their
+folders. They are found by their announcements and by a search at the start and
+whenever someone looks at the list. A track chosen there is followed by the
+ones after it in its folder. Its id names the server and the object, not the
+address of the file, so it can be a preset. The source is offered once there is
+a media server, or something has been sent to it.
+
+UPnP knows no passwords. The renderer therefore answers local addresses only,
+sends events to no others, asks no others for
+their contents, and refuses requests that a web page could make from
+a visitor's browser. `enabled = false` in the plugin's settings turns it off.
+
 ### Covers are addresses, and can be left out
 
 Batahola passes on where a cover or station logo is (`mpris:artUrl`) and never
@@ -195,7 +213,8 @@ browser.
 A player that shows no pictures leaves out the `artwork` feature, which is on by
 default. It sits in `batahola-ipc`, where the metadata of every source passes: a
 daemon built without it drops covers from any plugin, also from one that is
-built elsewhere.
+built elsewhere. The HTTP streaming plugin built without it does not ask media
+servers for them in the first place.
 
 ### Catalogue versus source list
 

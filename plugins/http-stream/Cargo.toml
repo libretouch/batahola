@@ -40,6 +40,15 @@ reqwest = { workspace = true, features = ["blocking"] }
 # symphonia's defaults (OGG/Vorbis/FLAC/WAV/PCM are, and stay on for the
 # stations that use them).
 symphonia = { workspace = true, features = ["mp3", "aac", "isomp4"] }
+# The network renderer. reqwest brings most of these along anyway.
+bytes = { workspace = true }
+futures-util = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "server", "client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+if-addrs = { workspace = true }
+roxmltree = { workspace = true }
+socket2 = { workspace = true }
 
 [dev-dependencies]
 toml = { workspace = true }

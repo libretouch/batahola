@@ -27,6 +27,7 @@ use crate::{
     playback,
     ring::{self, Samples},
     settings::Settings,
+    sources::Sources,
 };
 
 /// How long a station takes to fade out when it is stopped or replaced.
@@ -35,7 +36,7 @@ const FADE_OUT: Duration = Duration::from_millis(300);
 /// How long what left the ring may still be on its way to the speaker.
 const PLAYED: Duration = Duration::from_millis(50);
 
-fn decode_settings(settings: &Settings) -> DecodeSettings {
+pub fn decode_settings(settings: &Settings) -> DecodeSettings {
     DecodeSettings {
         connect_timeout: std::time::Duration::from_millis(settings.connect_timeout_ms),
         reconnect_delay: std::time::Duration::from_millis(settings.reconnect_delay_ms),
@@ -88,13 +89,14 @@ async fn probe(
 
 async fn apply_format(
     context: &PluginContext,
+    sources: &Sources,
     display_name: &str,
     format: decode::Format,
 ) -> Result<()> {
     let updated =
         descriptor::descriptor_with_format(display_name, descriptor::stream_format(format));
-    context
-        .update_sources(&[updated])
+    sources
+        .set_radio(context, updated)
         .await
         .map_err(|err| Error::Audio(format!("updating the declared stream format: {err}")))
 }
@@ -167,6 +169,7 @@ impl Session {
     pub async fn start(
         context: &PluginContext,
         source: &SourceId,
+        sources: &Sources,
         settings: &Settings,
         prepared: Prepared,
         previous: Option<&Self>,
@@ -179,7 +182,7 @@ impl Session {
         // descriptor's format at that point to decide how to resample this
         // node into the graph — see `attach_and_fade_in` in
         // `batahola-daemon`.
-        apply_format(context, &settings.display_name, prepared.format).await?;
+        apply_format(context, sources, &settings.display_name, prepared.format).await?;
         context
             .announce_node(source, prepared.node_id)
             .await
@@ -241,9 +244,6 @@ impl Session {
     }
 
     fn clear(&self) {
-        self.ring
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        ring::lock(&self.ring).clear();
     }
 }
