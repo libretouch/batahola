@@ -15,7 +15,9 @@ path = "src/main.rs"
 # `null` by default so `cargo test -p batahola-daemon` works without libpipewire
 # headers; the tests need NullBackend. Production builds pass
 # --features pipewire-backend, as the packaging and README document.
-default = ["null"]
+default = ["null", "artwork"]
+# Pass on covers and station logos, whichever plugin they come from.
+artwork = ["batahola-ipc/artwork"]
 # The development backend: real policy, no sound.
 null = ["batahola-audio/null"]
 # The production backend.

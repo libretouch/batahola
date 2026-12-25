@@ -12,7 +12,7 @@ repository = "https://github.com/libretouch/batahola"
 [workspace.dependencies]
 # Internal crates
 batahola-core = { path = "crates/batahola-core" }
-batahola-ipc = { path = "crates/batahola-ipc" }
+batahola-ipc = { path = "crates/batahola-ipc", default-features = false }
 # Backends are selected by the consumer, so no default is imposed here.
 batahola-audio = { path = "crates/batahola-audio", default-features = false }
 batahola-plugin = { path = "crates/batahola-plugin" }

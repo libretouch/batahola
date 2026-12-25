@@ -8,6 +8,7 @@
 //! no PipeWire node to name by property match: this process decodes the
 //! stream itself and creates the node, in `playback.rs`.
 
+mod artwork;
 mod catalogue;
 mod decode;
 mod descriptor;

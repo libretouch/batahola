@@ -11,12 +11,17 @@ repository.workspace = true
 name = "batahola-plugin-http_stream"
 path = "src/main.rs"
 
+[features]
+default = ["artwork"]
+# Ask for and report the addresses of covers and station logos.
+artwork = ["batahola-ipc/artwork"]
+
 [dependencies]
 batahola-core = { workspace = true }
 batahola-ipc = { workspace = true }
 batahola-plugin = { workspace = true }
 zbus = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

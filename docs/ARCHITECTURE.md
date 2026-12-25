@@ -184,6 +184,19 @@ example drop-ins — are in [`packaging/`](../packaging).
 `AnnounceNode` is the audio handshake: the plugin creates its own PipeWire node
 and reports the id, and the daemon links it in. No PCM crosses D-Bus.
 
+### Covers are addresses, and can be left out
+
+Batahola passes on where a cover or station logo is (`mpris:artUrl`) and never
+fetches one: only the player knows whether it has anything to show it on. The
+address is whatever the source named, often plain HTTP on the local network, so
+a player with a web page should fetch it itself rather than hand it to a
+browser.
+
+A player that shows no pictures leaves out the `artwork` feature, which is on by
+default. It sits in `batahola-ipc`, where the metadata of every source passes: a
+daemon built without it drops covers from any plugin, also from one that is
+built elsewhere.
+
 ### Catalogue versus source list
 
 A source is a thing arbitration switches between; a catalogue is what one

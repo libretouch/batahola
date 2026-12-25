@@ -15,6 +15,7 @@ use reqwest::Url;
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
+    artwork,
     library::{DIRECTORY_PREFIX, Station},
     settings::Settings,
 };
@@ -103,8 +104,7 @@ impl WireStation {
             url,
             genre: present(&genres.join(", ")),
             comment: Some(comment.join(" · ")),
-            // Shown by a page served over https, which loads nothing else.
-            logo: present(&self.favicon).filter(|logo| logo.starts_with("https://")),
+            logo: artwork::address(present(&self.favicon)),
         })
     }
 }
@@ -344,7 +344,10 @@ mod tests {
         assert_eq!(station.url, "https://a.example/live");
         assert_eq!(station.genre.as_deref(), Some("jazz, smooth jazz, srg"));
         assert_eq!(station.comment.as_deref(), Some("CH · AAC 192 kbit/s"));
-        assert_eq!(station.logo.as_deref(), Some("https://a.example/i.png"));
+        assert_eq!(
+            station.logo.as_deref(),
+            artwork::ENABLED.then_some("https://a.example/i.png")
+        );
     }
 
     #[test]
@@ -365,10 +368,10 @@ mod tests {
     }
 
     #[test]
-    fn a_logo_the_page_could_not_load_is_dropped() {
+    fn a_logo_that_is_not_a_web_address_is_dropped() {
         let station = wire(
             r#"{"stationuuid":"u","name":"N","url":"http://a.example/a","codec":"MP3",
-                "favicon":"http://a.example/i.png"}"#,
+                "favicon":"/i.png"}"#,
         )
         .unwrap();
         assert_eq!(station.logo, None);
