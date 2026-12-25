@@ -133,6 +133,7 @@ pub enum Object {
     Container {
         id: String,
         title: String,
+        artwork: Option<String>,
     },
     Track {
         id: String,
@@ -157,11 +158,17 @@ pub fn objects(text: &str) -> Option<(Vec<Object>, usize)> {
         .filter_map(|object| {
             let id = object.attribute("id")?.to_owned();
             if object.tag_name().name() == "container" {
-                let title = object
-                    .children()
-                    .filter(|node| node.tag_name().name() == "title")
-                    .find_map(self::text)?;
-                return Some(Object::Container { id, title });
+                let find = |name: &str| {
+                    object
+                        .children()
+                        .filter(|node| node.tag_name().name() == name)
+                        .find_map(self::text)
+                };
+                return Some(Object::Container {
+                    id,
+                    title: find("title")?,
+                    artwork: artwork::address(find("albumArtURI")),
+                });
             }
             let uri = playable(object)?;
             let mut metadata = describe_item(object, &uri);
@@ -388,7 +395,7 @@ mod tests {
     #[test]
     fn the_objects_of_a_media_server_are_read() {
         let document = r#"<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">
-<container id="1$7" parentID="1"><dc:title>Album &amp; more</dc:title></container>
+<container id="1$7" parentID="1"><dc:title>Album &amp; more</dc:title><upnp:albumArtURI>http://10.0.0.1/7.jpg</upnp:albumArtURI></container>
 <item id="1$8" parentID="1"><dc:title>Song</dc:title><upnp:artist>Band</upnp:artist>
 <res protocolInfo="http-get:*:audio/x-unknown:*">http://10.0.0.1/1.x</res>
 <res protocolInfo="http-get:*:audio/mpeg:DLNA.ORG_PN=MP3" duration="0:01:00">http://10.0.0.1/1.mp3?a=1&amp;b=2</res></item>
@@ -400,7 +407,8 @@ mod tests {
             objects[0],
             Object::Container {
                 id: "1$7".into(),
-                title: "Album & more".into()
+                title: "Album & more".into(),
+                artwork: artwork::address(Some("http://10.0.0.1/7.jpg".into())),
             }
         );
         let Object::Track { id, parent, media } = &objects[1] else {

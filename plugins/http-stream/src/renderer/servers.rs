@@ -62,6 +62,7 @@ type Id = String;
 #[derive(Debug, Clone)]
 struct Server {
     name: String,
+    icon: Option<String>,
     location: Url,
     /// The version of its content directory, and where to ask it.
     service: String,
@@ -197,6 +198,19 @@ fn child<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
+/// The largest picture of itself that `device` offers.
+fn icon(device: Node<'_, '_>, base: &Url) -> Option<String> {
+    let list = device
+        .children()
+        .find(|child| child.tag_name().name() == "iconList")?;
+    let icon = list
+        .children()
+        .filter(|icon| child(*icon, "url").is_some_and(|url| !url.is_empty()))
+        // The last of equal ones, which tends to be the PNG after the JPEG.
+        .max_by_key(|icon| child(*icon, "width").and_then(|width| width.parse::<u32>().ok()))?;
+    artwork::address(Some(base.join(child(icon, "url")?).ok()?.into()))
+}
+
 /// Read the description of a device, which is at `location`.
 fn server(description: &str, location: Url, expires: Instant) -> Option<Server> {
     let description = xml::repair(description);
@@ -214,10 +228,12 @@ fn server(description: &str, location: Url, expires: Instant) -> Option<Server> 
         .find_map(|node| child(node, "friendlyName"))
         .filter(|name| !name.is_empty())
         .unwrap_or("Media server");
+    let icon = service.ancestors().find_map(|node| icon(node, &base));
     let control = base.join(child(service, "controlURL")?).ok()?;
     address(&control)?;
     Some(Server {
         name: name.to_owned(),
+        icon,
         service: child(service, "serviceType")?.to_owned(),
         control,
         location,
@@ -273,10 +289,16 @@ pub fn parse_track(id: &str) -> Option<(&str, &str)> {
     id.split_once('/')
 }
 
-fn container(source: &SourceId, title: String, path: String) -> TrackMetadata {
+fn container(
+    source: &SourceId,
+    title: String,
+    artwork_uri: Option<String>,
+    path: String,
+) -> TrackMetadata {
     TrackMetadata {
         source: Some(source.clone()),
         title: Some(title),
+        artwork_uri,
         container_path: Some(path),
         ..TrackMetadata::default()
     }
@@ -460,7 +482,7 @@ impl Servers {
             return Ok(self
                 .list()
                 .into_iter()
-                .map(|(id, server)| container(source, server.name, path(&id, 0, ROOT)))
+                .map(|(id, server)| container(source, server.name, server.icon, path(&id, 0, ROOT)))
                 .collect());
         }
         let (server, start, object) =
@@ -470,7 +492,9 @@ impl Servers {
             .objects
             .into_iter()
             .map(|object| match object {
-                Object::Container { id, title } => container(source, title, path(server, 0, &id)),
+                Object::Container { id, title, artwork } => {
+                    container(source, title, artwork, path(server, 0, &id))
+                }
                 Object::Track { id, media, .. } => TrackMetadata {
                     source: Some(source.clone()),
                     id: Some(TrackId::new(format!("{server}/{id}"))),
@@ -482,6 +506,7 @@ impl Servers {
             entries.push(container(
                 source,
                 "More…".to_owned(),
+                None,
                 path(server, next, object),
             ));
         }
@@ -529,6 +554,8 @@ pub mod tests {
         if request.starts_with("GET /dir/desc.xml") {
             return format!(
                 "<root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><friendlyName>Music &amp; so</friendlyName>\
+                 <iconList><icon><width>48</width><url>/small.png</url></icon>\
+                 <icon><width>120</width><url>/large.png</url></icon></iconList>\
                  <serviceList><service><serviceType>{DIRECTORY}1</serviceType><controlURL>/ctl</controlURL>\
                  </service></serviceList></device></root>"
             );
@@ -592,7 +619,10 @@ pub mod tests {
     #[tokio::test]
     async fn a_server_that_leaves_is_forgotten() {
         let servers = servers(1).await;
-        assert_eq!(servers.list()[0].1.name, "Music & so");
+        let server = servers.list().remove(0).1;
+        assert_eq!(server.name, "Music & so");
+        let icon = server.location.join("/large.png").unwrap();
+        assert_eq!(server.icon, artwork::address(Some(icon.into())));
         let bye =
             format!("NOTIFY * HTTP/1.1\r\nNTS: ssdp:byebye\r\nUSN: uuid:s::{DEVICE}1\r\n\r\n");
         servers.hear(bye.as_bytes()).await;
