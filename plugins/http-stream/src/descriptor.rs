@@ -81,7 +81,7 @@ pub fn descriptor(display_name: &str) -> SourceDescriptor {
             | SourceCapabilities::REMOTE_DRIVEN)
             .bits(),
         format: placeholder_format().into(),
-        icon_name: String::new(),
+        icon_name: "radio".to_owned(),
         default_mix: MixMode::Exclusive.as_u8(),
     }
 }

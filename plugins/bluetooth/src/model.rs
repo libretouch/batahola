@@ -203,7 +203,7 @@ impl DeviceState {
             display_name: self.display_name(),
             capabilities: capabilities.bits(),
             format: StreamFormatWire::from(format),
-            icon_name: String::new(),
+            icon_name: "bluetooth".to_owned(),
             default_mix: MixMode::Exclusive.as_u8(),
         }
     }

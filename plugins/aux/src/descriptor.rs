@@ -69,7 +69,7 @@ pub fn descriptor(settings: &Settings) -> SourceDescriptor {
         // is left alone (see docs/plans/04-aux-plugin.md).
         capabilities: (SourceCapabilities::PLAY | SourceCapabilities::STOP).bits(),
         format: format.into(),
-        icon_name: String::new(),
+        icon_name: "audio-input-line".to_owned(),
         default_mix: MixMode::Exclusive.as_u8(),
     }
 }
