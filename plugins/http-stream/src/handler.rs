@@ -7,7 +7,7 @@
 //! decode-and-play machinery lives in [`crate::session`].
 
 use std::{
-    path::PathBuf,
+    path::Path,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -27,8 +27,10 @@ use crate::{
     catalogue, descriptor,
     directory::Directory,
     library::{Library, Station},
-    session::{Prepared, Session},
+    renderer::{self, Renderer},
+    session::{self, Prepared, Session},
     settings::Settings,
+    sources::Sources,
 };
 
 /// How long a bare activation waits before it connects. Playing a chosen
@@ -43,6 +45,7 @@ const SETTLE_DELAY: Duration = Duration::from_millis(400);
 #[derive(Debug)]
 struct Radio {
     settings: Settings,
+    sources: Arc<Sources>,
     library: Library,
     directory: Option<Directory>,
 
@@ -98,6 +101,7 @@ impl Drop for Turn {
 #[derive(Debug)]
 pub struct RadioHandler {
     radio: Arc<Radio>,
+    renderer: Option<Arc<Renderer>>,
 }
 
 impl Radio {
@@ -227,7 +231,15 @@ impl Radio {
         let started = match prepared {
             Ok(prepared) => {
                 let previous = session.as_ref();
-                Session::start(context, source, &self.settings, prepared, previous).await
+                Session::start(
+                    context,
+                    source,
+                    &self.sources,
+                    &self.settings,
+                    prepared,
+                    previous,
+                )
+                .await
             }
             Err(err) => Err(err),
         };
@@ -259,20 +271,46 @@ impl Radio {
 }
 
 impl RadioHandler {
+    /// Must be called on a Tokio runtime. `state` is the directory to keep
+    /// things in.
     #[must_use]
-    pub fn new(settings: Settings, state_file: PathBuf) -> Self {
+    pub fn new(settings: Settings, state: &Path) -> Self {
+        let sources = Arc::new(Sources::new(descriptor::descriptor(&settings.display_name)));
+        let renderer = settings.renderer.enabled.then(|| {
+            Arc::new(Renderer::new(
+                settings.renderer.clone(),
+                session::decode_settings(&settings),
+                Arc::clone(&sources),
+                state.to_owned(),
+            ))
+        });
         Self {
             radio: Arc::new(Radio {
                 directory: Directory::new(&settings),
-                library: Library::open(state_file),
+                library: Library::open(state.join("stations.json")),
                 settings,
+                sources,
                 ctx: OnceLock::new(),
                 session: Mutex::new(None),
                 // Not 0, which would be a turn that is starting.
                 turns: watch::Sender::new(1),
                 starting: Arc::default(),
             }),
+            renderer,
         }
+    }
+
+    /// The renderer, if there is one, so that it can say goodbye at the end.
+    #[must_use]
+    pub fn network_renderer(&self) -> Option<Arc<Renderer>> {
+        self.renderer.clone()
+    }
+
+    /// The renderer, if `source` is what it plays.
+    fn renderer(&self, source: &SourceId) -> Option<&Renderer> {
+        self.renderer
+            .as_deref()
+            .filter(|_| source.as_str() == renderer::SOURCE)
     }
 }
 
@@ -287,10 +325,13 @@ fn writable(path: &str) -> Result<()> {
 #[async_trait]
 impl SourceHandler for RadioHandler {
     async fn sources(&self) -> Vec<SourceDescriptor> {
-        vec![descriptor::descriptor(&self.radio.settings.display_name)]
+        self.radio.sources.all().await
     }
 
     async fn started(&self, context: PluginContext) {
+        if let Some(renderer) = &self.renderer {
+            renderer.started(&context).await;
+        }
         // Fails on a re-registration; the first context stays valid.
         let _ = self.radio.ctx.set(context);
     }
@@ -298,6 +339,9 @@ impl SourceHandler for RadioHandler {
     /// Resume the last station, in the background: connecting takes seconds,
     /// and a `Load` for another station may be right behind.
     async fn activate(&self, source: &SourceId, cause: ActivationCause) -> Result<()> {
+        if let Some(renderer) = self.renderer(source) {
+            return renderer.activate(cause);
+        }
         self.radio.context(source)?;
         if self.radio.is_starting() || self.radio.session.lock().await.is_some() {
             // Already holding the path: `Load` (not a bare re-activation) is
@@ -323,6 +367,10 @@ impl SourceHandler for RadioHandler {
     }
 
     async fn deactivate(&self, source: &SourceId) -> Result<()> {
+        if let Some(renderer) = self.renderer(source) {
+            renderer.deactivate();
+            return Ok(());
+        }
         tracing::info!(%source, "deactivating");
         self.radio.interrupt();
         // Dropping the session stops its decode thread and, via
@@ -332,6 +380,10 @@ impl SourceHandler for RadioHandler {
     }
 
     async fn play(&self, source: &SourceId) -> Result<()> {
+        if let Some(renderer) = self.renderer(source) {
+            renderer.play();
+            return Ok(());
+        }
         if self.radio.is_starting() {
             return Ok(());
         }
@@ -354,10 +406,18 @@ impl SourceHandler for RadioHandler {
     /// A live stream has no pause; the nearest thing is to stop, and `play`
     /// joins it again where it is by then.
     async fn pause(&self, source: &SourceId) -> Result<()> {
+        if let Some(renderer) = self.renderer(source) {
+            renderer.pause();
+            return Ok(());
+        }
         self.stop(source).await
     }
 
     async fn stop(&self, source: &SourceId) -> Result<()> {
+        if let Some(renderer) = self.renderer(source) {
+            renderer.stop();
+            return Ok(());
+        }
         self.radio.interrupt();
         if let Some(session) = self.radio.session.lock().await.as_ref() {
             session.stop_decode();
@@ -366,7 +426,43 @@ impl SourceHandler for RadioHandler {
         Ok(())
     }
 
+    async fn next(&self, source: &SourceId) -> Result<()> {
+        let renderer = self.renderer(source).ok_or_else(|| Error::Unsupported {
+            source_id: source.clone(),
+            capability: "next",
+        })?;
+        renderer.next();
+        Ok(())
+    }
+
+    async fn previous(&self, source: &SourceId) -> Result<()> {
+        let renderer = self.renderer(source).ok_or_else(|| Error::Unsupported {
+            source_id: source.clone(),
+            capability: "previous",
+        })?;
+        renderer.previous();
+        Ok(())
+    }
+
+    async fn seek(&self, source: &SourceId, position: Duration) -> Result<()> {
+        let renderer = self.renderer(source).ok_or_else(|| Error::Unsupported {
+            source_id: source.clone(),
+            capability: "seek",
+        })?;
+        renderer.seek(source, position)
+    }
+
+    async fn position(&self, source: &SourceId) -> Result<Duration> {
+        Ok(self
+            .renderer(source)
+            .map(Renderer::position)
+            .unwrap_or_default())
+    }
+
     async fn load(&self, source: &SourceId, track: &TrackId) -> Result<()> {
+        if let Some(renderer) = self.renderer(source) {
+            return renderer.load(track.as_str()).await;
+        }
         // Connecting is hard work for a small processor. Someone who has
         // chosen again already may do so once more.
         let hurried = self.radio.is_starting();
@@ -400,6 +496,9 @@ impl SourceHandler for RadioHandler {
     }
 
     async fn browse(&self, source: &SourceId, path: &str) -> Result<Vec<TrackMetadata>> {
+        if let Some(renderer) = self.renderer(source) {
+            return renderer.browse(source, path).await;
+        }
         catalogue::browse(
             source,
             &self.radio.settings.stations,
@@ -471,14 +570,22 @@ impl SourceHandler for RadioHandler {
 mod tests {
     use super::*;
     use crate::library::tests::{scratch, station};
+    use crate::settings::RendererSettings;
 
     /// A radio without a directory, so that no test asks a real one.
     fn radio(name: &str) -> RadioHandler {
         let settings = Settings {
             directory_servers: Vec::new(),
+            renderer: RendererSettings {
+                enabled: false,
+                ..RendererSettings::default()
+            },
             ..Settings::default()
         };
-        RadioHandler::new(settings, scratch(&format!("handler-{name}")))
+        RadioHandler::new(
+            settings,
+            scratch(&format!("handler-{name}")).parent().unwrap(),
+        )
     }
 
     fn source() -> SourceId {

@@ -11,12 +11,17 @@ repository.workspace = true
 name = "batahola-plugin-http_stream"
 path = "src/main.rs"
 
+[features]
+default = ["artwork"]
+# Ask for and report the addresses of covers and station logos.
+artwork = ["batahola-ipc/artwork"]
+
 [dependencies]
 batahola-core = { workspace = true }
 batahola-ipc = { workspace = true }
 batahola-plugin = { workspace = true }
 zbus = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -35,6 +40,15 @@ reqwest = { workspace = true, features = ["blocking"] }
 # symphonia's defaults (OGG/Vorbis/FLAC/WAV/PCM are, and stay on for the
 # stations that use them).
 symphonia = { workspace = true, features = ["mp3", "aac", "isomp4"] }
+# The network renderer. reqwest brings most of these along anyway.
+bytes = { workspace = true }
+futures-util = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "server", "client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+if-addrs = { workspace = true }
+roxmltree = { workspace = true }
+socket2 = { workspace = true }
 
 [dev-dependencies]
 toml = { workspace = true }

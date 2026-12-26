@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["artwork"]
+# Pass on the addresses of covers and station logos. Without it they are
+# dropped here, where the metadata of every source passes.
+artwork = []
+
 [dependencies]
 batahola-core = { workspace = true }
 zbus = { workspace = true }

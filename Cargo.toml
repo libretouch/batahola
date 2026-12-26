@@ -12,7 +12,7 @@ repository = "https://github.com/libretouch/batahola"
 [workspace.dependencies]
 # Internal crates
 batahola-core = { path = "crates/batahola-core" }
-batahola-ipc = { path = "crates/batahola-ipc" }
+batahola-ipc = { path = "crates/batahola-ipc", default-features = false }
 # Backends are selected by the consumer, so no default is imposed here.
 batahola-audio = { path = "crates/batahola-audio", default-features = false }
 batahola-plugin = { path = "crates/batahola-plugin" }
@@ -44,6 +44,13 @@ pipewire = "0.10"
 axum = "0.8"
 tokio-tungstenite = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs"] }
+bytes = "1"
+http-body-util = "0.1"
+hyper = "1"
+hyper-util = "0.1"
+if-addrs = "0.14"
+roxmltree = "0.21"
+socket2 = "0.6"
 rumqttc = "0.25"
 tower-http = { version = "0.6", features = ["fs", "trace"] }
 symphonia = "0.6"

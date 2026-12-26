@@ -65,6 +65,8 @@ jobs:
         with:
           key: ${{ matrix.toolchain }}
       - run: cargo test --workspace --all-features --locked
+      # Without covers, as a player that shows none builds it.
+      - run: cargo test -p batahola-ipc -p batahola-plugin-http-stream --no-default-features --locked
 
   doc:
     name: rustdoc

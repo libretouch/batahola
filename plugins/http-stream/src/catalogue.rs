@@ -12,6 +12,7 @@
 use batahola_core::{Error, Result, SourceId, TrackId, TrackMetadata};
 
 use crate::{
+    artwork,
     directory::{Directory, Group},
     library::{Library, Station},
     settings::StationConfig,
@@ -33,7 +34,7 @@ pub fn metadata_for(source: &SourceId, station: &Station) -> TrackMetadata {
         title: Some(station.name.clone()),
         genre: station.genre.clone(),
         comment: station.comment.clone(),
-        artwork_uri: station.logo.clone(),
+        artwork_uri: artwork::address(station.logo.clone()),
         // Unbounded: `TrackMetadata::is_live` and `is_container` both read
         // this pair (duration absent, container_path absent) to mean "a
         // playable, lengthless item" — exactly a station.

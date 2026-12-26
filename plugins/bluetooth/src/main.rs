@@ -7,6 +7,7 @@
 //! and tracks BlueZ device/AVRCP state. See `docs/plans/03-bluetooth-plugin.md`.
 
 mod bluez;
+mod covers;
 mod handler;
 mod model;
 mod push;

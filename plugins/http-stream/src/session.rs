@@ -17,16 +17,19 @@ use std::{
     time::Duration,
 };
 
-use batahola_core::{Error, Result, SourceId};
+use batahola_core::{Error, Result, SourceId, TrackMetadata};
 use batahola_plugin::PluginContext;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::{
-    decode::{self, DecodeSettings},
+    decode::{self, Announcement, DecodeSettings},
     descriptor,
+    icy::OnAir,
     library::Station,
     playback,
     ring::{self, Samples},
     settings::Settings,
+    sources::Sources,
 };
 
 /// How long a station takes to fade out when it is stopped or replaced.
@@ -35,7 +38,10 @@ const FADE_OUT: Duration = Duration::from_millis(300);
 /// How long what left the ring may still be on its way to the speaker.
 const PLAYED: Duration = Duration::from_millis(50);
 
-fn decode_settings(settings: &Settings) -> DecodeSettings {
+/// How often to look whether something can be heard yet.
+const HEARD: Duration = Duration::from_millis(250);
+
+pub fn decode_settings(settings: &Settings) -> DecodeSettings {
     DecodeSettings {
         connect_timeout: std::time::Duration::from_millis(settings.connect_timeout_ms),
         reconnect_delay: std::time::Duration::from_millis(settings.reconnect_delay_ms),
@@ -70,38 +76,114 @@ async fn probe(
     station: &Station,
     settings: &Settings,
     ring: &Samples,
-) -> Result<(decode::Format, Decoding)> {
+) -> Result<(decode::Format, Decoding, UnboundedReceiver<Announcement>)> {
     let decoding = Decoding(Arc::default());
     let (format_tx, format_rx) = tokio::sync::oneshot::channel();
+    let (on_air_tx, on_air) = mpsc::unbounded_channel();
     decode::spawn(
         station.url.clone(),
         decode_settings(settings),
         Arc::clone(ring),
         Arc::clone(&decoding.0),
         format_tx,
+        on_air_tx,
     );
     let format = format_rx
         .await
         .map_err(|_| Error::Audio(format!("{}: decode thread ended unexpectedly", station.id)))??;
-    Ok((format, decoding))
+    Ok((format, decoding, on_air))
 }
 
 async fn apply_format(
     context: &PluginContext,
+    sources: &Sources,
     display_name: &str,
     format: decode::Format,
 ) -> Result<()> {
     let updated =
         descriptor::descriptor_with_format(display_name, descriptor::stream_format(format));
-    context
-        .update_sources(&[updated])
+    sources
+        .set_radio(context, updated)
         .await
         .map_err(|err| Error::Audio(format!("updating the declared stream format: {err}")))
 }
 
-async fn report_metadata(context: &PluginContext, source: &SourceId, station: &Station) {
-    let meta = crate::catalogue::metadata_for(source, station);
-    if let Err(err) = context.report_metadata(source, &meta).await {
+/// What a station plays: the track, if the station says which, and otherwise the
+/// station itself.
+fn describe(source: &SourceId, station: &Station, on_air: &OnAir) -> TrackMetadata {
+    let mut meta = crate::catalogue::metadata_for(source, station);
+    let plain = |text: &str| -> String {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    // Many send their own name between two songs, alone or before a slogan.
+    let is_station = |text: &str| plain(text) == plain(&station.name);
+    let text = on_air.text.as_deref().filter(|text| !is_station(text));
+    let Some(text) = text else {
+        return meta;
+    };
+    let (artist, title) = match text.split_once(" - ") {
+        Some((artist, title)) if !artist.trim().is_empty() && !title.trim().is_empty() => {
+            (Some(artist.trim()), title.trim())
+        }
+        _ => (None, text),
+    };
+    meta.station = meta.title.replace(title.to_owned());
+    meta.artist = artist
+        .filter(|artist| !is_station(artist))
+        .map(str::to_owned);
+    if on_air.artwork.is_some() {
+        meta.artwork_uri.clone_from(&on_air.artwork);
+    }
+    meta
+}
+
+/// Reports what is on, each time once it can be heard.
+#[derive(Debug, Clone)]
+struct Reporter {
+    context: PluginContext,
+    source: SourceId,
+    station: Station,
+}
+
+impl Reporter {
+    async fn report(&self, on_air: &OnAir) {
+        let meta = describe(&self.source, &self.station, on_air);
+        report_metadata(&self.context, &self.source, &self.station, &meta).await;
+    }
+
+    /// Go on until the decode thread that sends to `announcements` ends.
+    fn follow(&self, ring: &Samples, mut announcements: UnboundedReceiver<Announcement>) {
+        let (this, ring) = (self.clone(), Arc::clone(ring));
+        tokio::spawn(async move {
+            let mut last = OnAir::default();
+            while let Some((at, on_air)) = announcements.recv().await {
+                while ring::lock(&ring).played() < at {
+                    // The thread ends when it is stopped, and with it what it
+                    // had queued.
+                    if announcements.is_closed() {
+                        return;
+                    }
+                    tokio::time::sleep(HEARD).await;
+                }
+                if on_air != last {
+                    this.report(&on_air).await;
+                    last = on_air;
+                }
+            }
+        });
+    }
+}
+
+async fn report_metadata(
+    context: &PluginContext,
+    source: &SourceId,
+    station: &Station,
+    meta: &TrackMetadata,
+) {
+    if let Err(err) = context.report_metadata(source, meta).await {
         tracing::warn!(%err, station = %station.id, "report_metadata failed");
     }
 }
@@ -114,6 +196,7 @@ pub struct Prepared {
     node_id: u32,
     ring: Samples,
     decoding: Decoding,
+    on_air: UnboundedReceiver<Announcement>,
     format: decode::Format,
     station: Station,
 }
@@ -123,7 +206,7 @@ impl Prepared {
     /// its actual format.
     pub async fn new(station: Station, settings: &Settings) -> Result<Self> {
         let ring = ring::new_ring();
-        let (format, decoding) = probe(&station, settings, &ring).await?;
+        let (format, decoding, on_air) = probe(&station, settings, &ring).await?;
 
         let node_name = format!("batahola-http-stream-{}", station.id.replace(':', "-"));
         let ring_for_thread = Arc::clone(&ring);
@@ -139,6 +222,7 @@ impl Prepared {
             node_id,
             ring,
             decoding,
+            on_air,
             format,
             station,
         })
@@ -156,6 +240,7 @@ pub struct Session {
     decode_settings: DecodeSettings,
     decoding: Decoding,
     format: decode::Format,
+    reporter: Reporter,
     pub station: Station,
 }
 
@@ -167,6 +252,7 @@ impl Session {
     pub async fn start(
         context: &PluginContext,
         source: &SourceId,
+        sources: &Sources,
         settings: &Settings,
         prepared: Prepared,
         previous: Option<&Self>,
@@ -179,13 +265,19 @@ impl Session {
         // descriptor's format at that point to decide how to resample this
         // node into the graph — see `attach_and_fade_in` in
         // `batahola-daemon`.
-        apply_format(context, &settings.display_name, prepared.format).await?;
+        apply_format(context, sources, &settings.display_name, prepared.format).await?;
         context
             .announce_node(source, prepared.node_id)
             .await
             .map_err(|err| Error::Audio(format!("announcing the node: {err}")))?;
 
-        report_metadata(context, source, &prepared.station).await;
+        let reporter = Reporter {
+            context: context.clone(),
+            source: source.clone(),
+            station: prepared.station.clone(),
+        };
+        reporter.report(&OnAir::default()).await;
+        reporter.follow(&prepared.ring, prepared.on_air);
 
         Ok(Self {
             playback: prepared.playback,
@@ -193,6 +285,7 @@ impl Session {
             decode_settings: decode_settings(settings),
             decoding: prepared.decoding,
             format: prepared.format,
+            reporter,
             station: prepared.station,
         })
     }
@@ -230,20 +323,65 @@ impl Session {
         // this station's format again. With nobody waiting for it, the thread
         // also keeps trying if the station does not answer at first.
         let (format_tx, _) = tokio::sync::oneshot::channel();
+        let (on_air_tx, on_air) = mpsc::unbounded_channel();
         decode::spawn(
             self.station.url.clone(),
             self.decode_settings.clone(),
             Arc::clone(&self.ring),
             Arc::clone(&decoding.0),
             format_tx,
+            on_air_tx,
         );
+        self.reporter.follow(&self.ring, on_air);
         self.decoding = decoding;
     }
 
     fn clear(&self) {
-        self.ring
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        ring::lock(&self.ring).clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_station_says_what_it_plays_or_is_shown_itself() {
+        let source = SourceId::new("radio");
+        let station = Station {
+            name: "Rock Antenne Perlen".into(),
+            logo: Some("http://a/logo.png".into()),
+            ..Station::default()
+        };
+        let describe = |text: Option<&str>, cover: Option<&str>| {
+            let on_air = OnAir {
+                text: text.map(str::to_owned),
+                artwork: cover.map(str::to_owned),
+            };
+            describe(&source, &station, &on_air)
+        };
+        let name = Some("Rock Antenne Perlen");
+        let logo = crate::artwork::address(station.logo.clone());
+        for (text, artist, title) in [
+            ("A - B - C", Some("A"), "B - C"),
+            ("The late news", None, "The late news"),
+            ("A - ", None, "A - "),
+            ("*** ROCK ANTENNE Perlen - Nonstop!", None, "Nonstop!"),
+        ] {
+            let track = describe(Some(text), None);
+            assert_eq!(track.artist.as_deref(), artist);
+            assert_eq!(track.title.as_deref(), Some(title));
+            assert_eq!(track.station.as_deref(), name);
+            assert_eq!(track.artwork_uri, logo);
+            assert!(track.is_live());
+        }
+        for text in [None, Some("ROCK ANTENNE - Perlen")] {
+            let none = describe(text, Some("http://a/cover.jpg"));
+            assert_eq!(none.title.as_deref(), name);
+            assert_eq!((none.artist, none.station), (None, None));
+            assert_eq!(none.artwork_uri, logo);
+        }
+        let cover = Some("http://a/cover.jpg");
+        assert_eq!(describe(Some("A - B"), cover).artwork_uri.as_deref(), cover);
     }
 }

@@ -38,6 +38,20 @@ directory_servers = [
 # deprioritise requests carrying a generic library default.
 user_agent = "Batahola/0.1"
 
+# The network renderer (UPnP AV, also known as DLNA): other devices on the
+# local network find this one, send what is to be played, and control it. UPnP
+# has no passwords, so that is anyone on that network. Its source also browses
+# the media servers there.
+[renderer]
+enabled = true
+# What they call this device. Empty for the name the system has:
+# PRETTY_HOSTNAME in /etc/machine-info, or else the host name.
+name = ""
+# What its source is called on this device.
+display_name = "DLNA"
+# TCP port of its description and control; UDP port 1900 is used as well.
+port = 49494
+
 # Every entry here is one item in this source's catalogue (`Source1.Browse`
 # lists them; `Source1.Load` selects one by `id`) rather than a source of its
 # own — a station list is not a list of sources, see docs/ARCHITECTURE.md.

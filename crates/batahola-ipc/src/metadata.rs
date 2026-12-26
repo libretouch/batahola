@@ -31,6 +31,8 @@ pub const KEY_SOURCE_ID: &str = "batahola:sourceId";
 /// entry. Present only on containers, and only in browse or search results.
 pub const KEY_CONTAINER_PATH: &str = "batahola:containerPath";
 
+/// Batahola extension: the radio station; see `TrackMetadata::station`.
+pub const KEY_STATION: &str = "batahola:station";
 pub const KEY_COMMENT: &str = "xesam:comment";
 pub const KEY_URL: &str = "xesam:url";
 /// Batahola extension: present and true on browse entries the user may
@@ -45,6 +47,9 @@ fn put(map: &mut MetadataMap, key: &str, value: Variant<'_>) {
         map.insert(key.to_owned(), owned);
     }
 }
+
+/// Whether this build passes on the addresses of covers and station logos.
+pub const ARTWORK: bool = cfg!(feature = "artwork");
 
 fn put_str(map: &mut MetadataMap, key: &str, value: Option<&String>) {
     if let Some(text) = value.filter(|s| !s.is_empty()) {
@@ -68,8 +73,13 @@ pub fn encode(meta: &TrackMetadata) -> MetadataMap {
     put_str(&mut map, KEY_ALBUM, meta.album.as_ref());
     put_str(&mut map, KEY_ALBUM_ARTIST, meta.album_artist.as_ref());
     put_str(&mut map, KEY_GENRE, meta.genre.as_ref());
-    put_str(&mut map, KEY_ART_URL, meta.artwork_uri.as_ref());
+    put_str(
+        &mut map,
+        KEY_ART_URL,
+        meta.artwork_uri.as_ref().filter(|_| ARTWORK),
+    );
     put_str(&mut map, KEY_CONTAINER_PATH, meta.container_path.as_ref());
+    put_str(&mut map, KEY_STATION, meta.station.as_ref());
     put_str(&mut map, KEY_COMMENT, meta.comment.as_ref());
     put_str(&mut map, KEY_URL, meta.url.as_ref());
     if meta.writable {
@@ -130,8 +140,9 @@ pub fn decode(map: &MetadataMap) -> TrackMetadata {
         year: get_u32(map, KEY_YEAR),
         genre: get_string(map, KEY_GENRE),
         duration,
-        artwork_uri: get_string(map, KEY_ART_URL),
+        artwork_uri: get_string(map, KEY_ART_URL).filter(|_| ARTWORK),
         container_path: get_string(map, KEY_CONTAINER_PATH),
+        station: get_string(map, KEY_STATION),
         comment: get_string(map, KEY_COMMENT),
         url: get_string(map, KEY_URL),
         writable: map
@@ -162,8 +173,9 @@ mod tests {
             year: Some(1967),
             genre: Some("Folk".into()),
             duration: Some(Duration::from_millis(218_500)),
-            artwork_uri: Some("http://localhost:8080/art/1".into()),
+            artwork_uri: ARTWORK.then(|| "http://localhost:8080/art/1".into()),
             container_path: None,
+            station: Some("Radio".into()),
             comment: Some("Remastered".into()),
             url: Some("file:///music/cohen/suzanne.flac".into()),
             writable: true,
@@ -192,6 +204,20 @@ mod tests {
         let map = encode(&station);
         assert!(!map.contains_key(KEY_CONTAINER_PATH));
         assert!(!decode(&map).is_container());
+    }
+
+    #[test]
+    fn covers_pass_only_with_the_feature() {
+        let track = TrackMetadata {
+            artwork_uri: Some("http://a/cover.jpg".into()),
+            ..TrackMetadata::default()
+        };
+        assert_eq!(encode(&track).contains_key(KEY_ART_URL), ARTWORK);
+
+        // A plugin that was built with it, and a daemon without.
+        let mut map = MetadataMap::new();
+        put(&mut map, KEY_ART_URL, Variant::from("http://a/cover.jpg"));
+        assert_eq!(decode(&map).artwork_uri.is_some(), ARTWORK);
     }
 
     #[test]

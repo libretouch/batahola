@@ -184,6 +184,54 @@ example drop-ins — are in [`packaging/`](../packaging).
 `AnnounceNode` is the audio handshake: the plugin creates its own PipeWire node
 and reports the id, and the daemon links it in. No PCM crosses D-Bus.
 
+### The DLNA renderer is part of the HTTP streaming plugin
+
+Its source is separate, but not its process: it plays the same things in the
+same way as the radio, only on somebody else's request, and a second process
+would hold the decoders and the HTTP client in memory once more.
+
+The source also has a catalogue: the media servers on the network and their
+folders. They are found by their announcements and by a search at the start and
+whenever someone looks at the list. A track chosen there is followed by the
+ones after it in its folder. Its id names the server and the object, not the
+address of the file, so it can be a preset. The source is offered once there is
+a media server, or something has been sent to it.
+
+UPnP knows no passwords. The renderer therefore answers local addresses only,
+sends events to no others, asks no others for
+their contents, and refuses requests that a web page could make from
+a visitor's browser. `enabled = false` in the plugin's settings turns it off.
+
+### What a station plays
+
+Many stations send the current track along with the audio, as a line of text at
+regular intervals. The plugin asks for it, takes it out of the stream, and
+reports it once the audio that it came with is played rather than when it
+arrives. The line is split at its first ` - ` into artist and title, which is a
+convention and no more. `batahola:station` then has the station's name, so that
+a player can show it as well, and name a preset after it.
+
+### Covers are addresses, and can be left out
+
+Batahola passes on where a cover or station logo is (`mpris:artUrl`) and never
+fetches one: only the player knows whether it has anything to show it on. The
+address is whatever the source named, often plain HTTP on the local network, so
+a player with a web page should fetch it itself rather than hand it to a
+browser.
+
+A phone's cover has no address: it comes over Bluetooth (AVRCP 1.6), and the
+plugin names the file it keeps it in (`file:///run/batahola/bluetooth/...`).
+That file is there while the track is on, and each has a name of its own. This
+needs BlueZ's `obexd`, which the plugin runs only while a phone that offers
+covers is connected, and the player's `ObexPort` property, which BlueZ has only
+in experimental mode. Without either there are just no covers.
+
+A player that shows no pictures leaves out the `artwork` feature, which is on by
+default. It sits in `batahola-ipc`, where the metadata of every source passes: a
+daemon built without it drops covers from any plugin, also from one that is
+built elsewhere. The HTTP streaming and Bluetooth plugins built without it do
+not ask media servers and phones for them in the first place.
+
 ### Catalogue versus source list
 
 A source is a thing arbitration switches between; a catalogue is what one

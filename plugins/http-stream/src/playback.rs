@@ -26,7 +26,10 @@ use pipewire::{
     stream::{StreamFlags, StreamRc, StreamState},
 };
 
-use crate::{decode::Format, ring::Samples};
+use crate::{
+    decode::Format,
+    ring::{self, Samples},
+};
 
 enum Msg {
     Quit,
@@ -168,17 +171,10 @@ fn run(
 
                 let want_frames = slice.len() / stride.max(1);
                 let want_samples = want_frames * usize::from(channels);
-                let written_samples = {
-                    let mut queue = samples
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let take = want_samples.min(queue.len());
-                    for (i, sample) in queue.drain(..take).enumerate() {
-                        let at = i * size_of::<f32>();
-                        slice[at..at + size_of::<f32>()].copy_from_slice(&sample.to_le_bytes());
-                    }
-                    take
-                };
+                let written_samples = ring::lock(&samples).play(want_samples, |i, sample| {
+                    let at = i * size_of::<f32>();
+                    slice[at..at + size_of::<f32>()].copy_from_slice(&sample.to_le_bytes());
+                });
                 let written_bytes = written_samples * size_of::<f32>();
                 // Underrun: pad with silence rather than replaying stale
                 // bytes or leaving the tail uninitialised.

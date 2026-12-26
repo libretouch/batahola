@@ -20,3 +20,7 @@ auto_activate = true
 # most recently used first. Selecting one makes the speaker connect to it.
 # 0 lists only what is connected.
 recent_devices = 3
+
+# BlueZ's obexd, which fetches covers from phones that offer them. The plugin
+# runs it while such a phone is connected, and does without if it is not there.
+obexd = "/usr/libexec/bluetooth/obexd"

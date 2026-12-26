@@ -17,7 +17,8 @@ use std::{
 
 use async_trait::async_trait;
 use batahola_core::{
-    ActivationCause, Error as CoreError, PlaybackStatus, Result as CoreResult, SourceId, Volume,
+    ActivationCause, Error as CoreError, PlaybackStatus, Result as CoreResult, SourceId,
+    TrackMetadata, Volume,
 };
 use batahola_ipc::SourceDescriptor;
 use batahola_plugin::{PluginContext, SourceHandler};
@@ -27,9 +28,10 @@ use zbus::{Connection, proxy::CacheProperties};
 
 use crate::{
     bluez::{Device1Proxy, MediaPlayer1Proxy, MediaTransport1Proxy},
+    covers::Covers,
     model::{
         DEVICE_INTERFACE, DeviceRegistry, DeviceState, PropMap, TransportState,
-        affects_source_list, diff_playable, status_from_avrcp, track_from_bluez,
+        affects_source_list, cover_from_bluez, diff_playable, status_from_avrcp, track_from_bluez,
     },
     push::DaemonPush,
     recent::Recent,
@@ -123,13 +125,16 @@ pub struct BluetoothHandler {
     connecting: Arc<Mutex<Option<String>>>,
     /// The volume the phone is still to be given.
     owed_volume: Arc<Mutex<Option<OwedVolume>>>,
+    covers: Covers,
 }
 
 impl BluetoothHandler {
     #[must_use]
     pub fn new(system_bus: Connection, push: DaemonPush, settings: Settings) -> Self {
         let registry = DeviceRegistry::new(Recent::from_environment(), settings.recent_devices);
+        let covers = Covers::new(system_bus.clone(), settings.obexd.clone());
         Self {
+            covers,
             system_bus,
             push,
             settings,
@@ -434,15 +439,23 @@ impl BluetoothHandler {
     /// Report AVRCP `Status`/`Track` changes for the player at `player_path`,
     /// resolving it back to the source id of the device it is nested under.
     async fn handle_player_change(&self, player_path: &str, changed: &PropMap) {
-        let Some(source_id) = self
+        let Some((source_id, address)) = self
             .registry
             .lock()
             .await
             .device_for_player(player_path)
-            .map(|(_, device)| device.source_id())
+            .map(|(_, device)| (device.source_id(), device.address.clone()))
         else {
             return;
         };
+
+        if let Some(port) = changed
+            .get("ObexPort")
+            .and_then(|value| value.try_clone().ok())
+            .and_then(|value| u16::try_from(value).ok())
+        {
+            self.covers.open(player_path, &address, port);
+        }
 
         if let Some(status) = changed
             .get("Status")
@@ -460,12 +473,32 @@ impl BluetoothHandler {
             .get("Track")
             .and_then(|v| v.try_clone().ok())
             .and_then(|v| PropMap::try_from(v).ok())
-            && let Err(err) = self
-                .push
-                .report_metadata(&source_id, &track_from_bluez(&track))
-                .await
         {
+            let track = self.covers.track(
+                player_path,
+                track_from_bluez(&track),
+                cover_from_bluez(&track),
+            );
+            self.report_track(&source_id, &track).await;
+        }
+    }
+
+    async fn report_track(&self, source_id: &SourceId, track: &TrackMetadata) {
+        if let Err(err) = self.push.report_metadata(source_id, track).await {
             tracing::warn!(%err, %source_id, "report_metadata failed");
+        }
+    }
+
+    /// Report a track again whose cover has come after it.
+    async fn handle_cover(&self, player_path: &str, track: &TrackMetadata) {
+        let source_id = self
+            .registry
+            .lock()
+            .await
+            .device_for_player(player_path)
+            .map(|(_, device)| device.source_id());
+        if let Some(source_id) = source_id {
+            self.report_track(&source_id, track).await;
         }
     }
 
@@ -821,6 +854,7 @@ pub async fn watch(handler: BluetoothHandler) {
         // Whatever was connected went with it.
         handler.registry.lock().await.clear();
         handler.transports.lock().await.clear();
+        handler.covers.clear();
         if let Err(err) = handler.push.update_sources(&[]).await {
             tracing::debug!(%err, "update_sources failed");
         }
@@ -921,6 +955,9 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
                 // A gone-for-good device also drops any player nested under
                 // it, even if BlueZ never sends a separate removal for that
                 // nested path — `remove_device` already accounts for that.
+                if is_device || is_player {
+                    handler.covers.close(&path);
+                }
                 if is_device {
                     handler.registry.lock().await.remove_device(&path);
                     // BlueZ recycles transport paths (fd0, fd1, ...), so a
@@ -939,6 +976,11 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
                     handler.transports.lock().await.remove(&path);
                 }
                 handler.reconcile(&mut previously_playable).await;
+            }
+            tracks = handler.covers.arrived() => {
+                for (player, track) in tracks {
+                    handler.handle_cover(&player, &track).await;
+                }
             }
             change = rx.recv() => {
                 let Some(change) = change else { continue };

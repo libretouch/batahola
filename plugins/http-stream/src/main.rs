@@ -7,17 +7,24 @@
 //! station list is not a list of sources. Unlike aux or Bluetooth, there is
 //! no PipeWire node to name by property match: this process decodes the
 //! stream itself and creates the node, in `playback.rs`.
+//!
+//! A second source, in `renderer/`, plays what other devices on the network
+//! send.
 
+mod artwork;
 mod catalogue;
 mod decode;
 mod descriptor;
 mod directory;
 mod handler;
+mod icy;
 mod library;
 mod playback;
+mod renderer;
 mod ring;
 mod session;
 mod settings;
+mod sources;
 
 use batahola_plugin::PluginConfig;
 use handler::RadioHandler;
@@ -35,6 +42,11 @@ async fn main() -> anyhow::Result<()> {
     let config = PluginConfig::new("http_stream");
     let settings: Settings = config.load_settings()?;
 
-    batahola_plugin::run(config, RadioHandler::new(settings, library::state_file())).await?;
-    Ok(())
+    let handler = RadioHandler::new(settings, &library::state_directory());
+    let renderer = handler.network_renderer();
+    let result = batahola_plugin::run(config, handler).await;
+    if let Some(renderer) = renderer {
+        renderer.leave().await;
+    }
+    Ok(result?)
 }

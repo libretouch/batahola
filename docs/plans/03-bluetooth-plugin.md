@@ -57,7 +57,8 @@ when a device does not publish a name.
 
 **Descriptor:**
 - `display_name`: the device `Alias`, else `Name`, else the address.
-- `capabilities`: `PLAY | PAUSE | NEXT | PREVIOUS | OWN_VOLUME | REMOTE_DRIVEN`.
+- `capabilities`: `PLAY | PAUSE | OWN_VOLUME | REMOTE_DRIVEN`, and `NEXT | PREVIOUS`
+  while the device has a `MediaPlayer1`.
   Bluetooth now sets `OWN_VOLUME`: AVRCP absolute volume is synchronized in
   both directions and the graph stays at unity to avoid double attenuation.
 - `format`: 44100 Hz, stereo, F32, **`ClockClass::RemoteClocked`**. This is the

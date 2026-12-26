@@ -71,13 +71,11 @@ pub struct Library {
 
 /// systemd names the unit's `StateDirectory=` in the environment.
 #[must_use]
-pub fn state_file() -> PathBuf {
-    std::env::var_os("STATE_DIRECTORY")
-        .map_or_else(
-            || PathBuf::from("/var/lib/batahola/http_stream"),
-            PathBuf::from,
-        )
-        .join("stations.json")
+pub fn state_directory() -> PathBuf {
+    std::env::var_os("STATE_DIRECTORY").map_or_else(
+        || PathBuf::from("/var/lib/batahola/http_stream"),
+        PathBuf::from,
+    )
 }
 
 /// A name as it is stored, or why it cannot be.
