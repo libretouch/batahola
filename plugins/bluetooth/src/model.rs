@@ -183,14 +183,21 @@ impl DeviceState {
     }
 
     /// The [`SourceDescriptor`] this device advertises.
+    ///
+    /// `controllable` is whether it has a player that takes commands. `BlueZ`
+    /// makes one only for a device whose AVRCP record says so. That is as much
+    /// as can be known: the feature bits of a player are the same for every
+    /// app on Android, whether the app can skip or not.
     #[must_use]
-    pub fn descriptor(&self, available: bool) -> SourceDescriptor {
+    pub fn descriptor(&self, available: bool, controllable: bool) -> SourceDescriptor {
         let mut capabilities = SourceCapabilities::PLAY
             | SourceCapabilities::PAUSE
-            | SourceCapabilities::NEXT
-            | SourceCapabilities::PREVIOUS
             | SourceCapabilities::OWN_VOLUME
             | SourceCapabilities::REMOTE_DRIVEN;
+        capabilities.set(
+            SourceCapabilities::NEXT | SourceCapabilities::PREVIOUS,
+            controllable,
+        );
         capabilities.set(SourceCapabilities::DISCONNECTED, !available);
 
         let format = StreamFormat {
@@ -502,7 +509,9 @@ impl DeviceRegistry {
     pub fn sources(&self) -> Vec<SourceDescriptor> {
         self.offered()
             .into_iter()
-            .map(|(_, state, available)| state.descriptor(available))
+            .map(|(path, state, available)| {
+                state.descriptor(available, self.player_for_device(path).is_some())
+            })
             .collect()
     }
 
@@ -512,7 +521,7 @@ impl DeviceRegistry {
         self.offered()
             .into_iter()
             .filter(|(path, _, available)| *available && Some(*path) != except)
-            .map(|(_, state, _)| state.descriptor(true))
+            .map(|(path, state, _)| state.descriptor(true, self.player_for_device(path).is_some()))
             .collect()
     }
 }
@@ -679,7 +688,7 @@ mod tests {
         let state = DeviceState::from_properties(&device_props());
         assert!(state.is_playable());
 
-        let descriptor = state.descriptor(true);
+        let descriptor = state.descriptor(true, true);
         let caps = descriptor.capabilities();
         assert!(caps.contains(SourceCapabilities::PLAY));
         assert!(caps.contains(SourceCapabilities::PAUSE));
@@ -699,7 +708,7 @@ mod tests {
         // minutes and then glitches once the drift accumulates — see
         // `ClockClass::RemoteClocked`'s own docs.
         let state = DeviceState::from_properties(&device_props());
-        let format = StreamFormat::try_from(state.descriptor(true).format).unwrap();
+        let format = StreamFormat::try_from(state.descriptor(true, true).format).unwrap();
         assert_eq!(format.clock, ClockClass::RemoteClocked);
     }
 
@@ -1066,6 +1075,23 @@ mod tests {
             uuids: vec![A2DP_SOURCE_UUID.into()],
             ..DeviceState::default()
         }
+    }
+
+    #[test]
+    fn only_a_device_with_a_player_can_skip() {
+        let skip = SourceCapabilities::NEXT | SourceCapabilities::PREVIOUS;
+        let mut registry = DeviceRegistry::new(Recent::default(), 0);
+        registry.upsert_device("/a", paired("a", "a"));
+        registry.apply_device_properties("/a", &delta(&[("Connected", value(true))]));
+        registry.upsert_transport("/a/fd0");
+        assert!(!registry.sources()[0].capabilities().intersects(skip));
+
+        registry.upsert_player("/a/player0");
+        assert!(registry.sources()[0].capabilities().contains(skip));
+        assert!(registry.sources_held(None)[0].capabilities().contains(skip));
+
+        registry.remove_player("/a/player0");
+        assert!(!registry.sources()[0].capabilities().intersects(skip));
     }
 
     #[test]
