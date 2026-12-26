@@ -219,11 +219,18 @@ address is whatever the source named, often plain HTTP on the local network, so
 a player with a web page should fetch it itself rather than hand it to a
 browser.
 
+A phone's cover has no address: it comes over Bluetooth (AVRCP 1.6), and the
+plugin names the file it keeps it in (`file:///run/batahola/bluetooth/...`).
+That file is there while the track is on, and each has a name of its own. This
+needs BlueZ's `obexd`, which the plugin runs only while a phone that offers
+covers is connected, and the player's `ObexPort` property, which BlueZ has only
+in experimental mode. Without either there are just no covers.
+
 A player that shows no pictures leaves out the `artwork` feature, which is on by
 default. It sits in `batahola-ipc`, where the metadata of every source passes: a
 daemon built without it drops covers from any plugin, also from one that is
-built elsewhere. The HTTP streaming plugin built without it does not ask media
-servers for them in the first place.
+built elsewhere. The HTTP streaming and Bluetooth plugins built without it do
+not ask media servers and phones for them in the first place.
 
 ### Catalogue versus source list
 

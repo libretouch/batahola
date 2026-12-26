@@ -94,6 +94,8 @@ LimitMEMLOCK=infinity
 
 StateDirectory=batahola/%i
 CacheDirectory=batahola/%i
+# For what others read: the Bluetooth plugin keeps the current cover here.
+RuntimeDirectory=batahola/%i
 
 [Install]
 # Enabling a plugin adds it to the daemon's wants, so `systemctl start

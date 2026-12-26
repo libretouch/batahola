@@ -13,6 +13,10 @@
 //! (`/org/bluez/hci0/dev_AA_.../player0`), discovered at runtime, so every
 //! caller builds the proxy explicitly with `MediaPlayer1Proxy::builder`.
 
+use std::collections::HashMap;
+
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
+
 #[zbus::proxy(interface = "org.bluez.MediaPlayer1", default_service = "org.bluez")]
 pub trait MediaPlayer1 {
     fn play(&self) -> zbus::Result<()>;
@@ -41,4 +45,49 @@ pub trait MediaTransport1 {
 
     #[zbus(property)]
     fn set_volume(&self, volume: u16) -> zbus::Result<()>;
+}
+
+/// `obexd`'s side, which only knows covers here; see [`crate::covers`].
+#[zbus::proxy(
+    interface = "org.bluez.obex.Client1",
+    default_service = "org.bluez.obex",
+    default_path = "/org/bluez/obex"
+)]
+pub trait ObexClient1 {
+    /// The session ends with the connection that asked for it.
+    fn create_session(
+        &self,
+        destination: &str,
+        args: HashMap<&str, Variant<'_>>,
+    ) -> zbus::Result<OwnedObjectPath>;
+}
+
+#[zbus::proxy(
+    interface = "org.bluez.obex.Image1",
+    default_service = "org.bluez.obex"
+)]
+pub trait ObexImage1 {
+    /// In which sizes and encodings the phone has the picture.
+    fn properties(&self, handle: &str) -> zbus::Result<Vec<HashMap<String, OwnedVariant>>>;
+    fn get(
+        &self,
+        file: &str,
+        handle: &str,
+        description: HashMap<&str, Variant<'_>>,
+    ) -> zbus::Result<(OwnedObjectPath, HashMap<String, OwnedVariant>)>;
+    fn get_thumbnail(
+        &self,
+        file: &str,
+        handle: &str,
+    ) -> zbus::Result<(OwnedObjectPath, HashMap<String, OwnedVariant>)>;
+}
+
+#[zbus::proxy(
+    interface = "org.bluez.obex.Transfer1",
+    default_service = "org.bluez.obex"
+)]
+pub trait ObexTransfer1 {
+    fn cancel(&self) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn status(&self) -> zbus::Result<String>;
 }

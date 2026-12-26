@@ -11,12 +11,17 @@ repository.workspace = true
 name = "batahola-plugin-bluetooth"
 path = "src/main.rs"
 
+[features]
+default = ["artwork"]
+# Fetch covers from the phone, through BlueZ's obexd.
+artwork = ["batahola-ipc/artwork"]
+
 [dependencies]
 batahola-core = { workspace = true }
 batahola-ipc = { workspace = true }
 batahola-plugin = { workspace = true }
 zbus = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "process", "sync", "time", "signal"] }
 futures-util = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }

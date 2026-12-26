@@ -101,6 +101,12 @@ pub fn track_from_bluez(track: &PropMap) -> TrackMetadata {
     }
 }
 
+/// What the phone calls the cover of `track`, if it has one.
+#[must_use]
+pub fn cover_from_bluez(track: &PropMap) -> Option<String> {
+    get_string(track, "ImgHandle")
+}
+
 /// A BlueZ device's playable state, assembled from `org.bluez.Device1`
 /// properties.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

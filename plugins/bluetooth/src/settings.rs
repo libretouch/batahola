@@ -1,5 +1,7 @@
 //! This plugin's own settings: `/etc/batahola/plugins.d/bluetooth.toml`.
 
+use std::path::PathBuf;
+
 use serde::Deserialize;
 
 /// Loaded via [`batahola_plugin::PluginConfig::load_settings`]. A missing
@@ -24,6 +26,10 @@ pub struct Settings {
     /// How many paired devices to offer while they are not connected, the
     /// most recently used first. Selecting one connects to it.
     pub recent_devices: usize,
+
+    /// BlueZ's `obexd`, which fetches covers from the phone. Without it there
+    /// are none.
+    pub obexd: PathBuf,
 }
 
 impl Default for Settings {
@@ -32,6 +38,7 @@ impl Default for Settings {
             node_match_key: "api.bluez5.address".to_owned(),
             auto_activate: true,
             recent_devices: 3,
+            obexd: "/usr/libexec/bluetooth/obexd".into(),
         }
     }
 }
@@ -54,6 +61,7 @@ mod tests {
             node_match_key = "node.name"
             auto_activate = false
             recent_devices = 0
+            obexd = "/usr/lib/bluetooth/obexd"
             "#,
         )
         .unwrap();
