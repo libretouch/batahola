@@ -130,3 +130,22 @@ Keep D-Bus calls in a thin layer over these.
 binary starts, connects to both buses, and logs discovered devices. It will
 fail to register if no daemon is running — that is expected and the SDK retries
 with backoff.
+
+## LE Audio
+
+LE Audio needs a controller with isochronous channels (Bluetooth 5.2) and
+BlueZ's experimental interfaces. To this plugin it is another kind of
+`MediaTransport1`, told by its `UUID`; the node has the same
+`api.bluez5.address`. What differs:
+
+- The transport only exists while there is something to hear. A phone that has
+  used LE Audio stays a source until it disconnects.
+- `Volume` goes up to 255, and is the volume control service of *this* end. A
+  transport that appears is given the volume; only later changes are the
+  phone's.
+- Transport control and metadata come from the media control service
+  (`mcp_gmcs/playerN`). An AVRCP player of the same phone is ignored then.
+- There are no covers.
+
+This has not been tried with a phone yet. In particular, a phone might send
+left and right as two streams, which would be two nodes.
