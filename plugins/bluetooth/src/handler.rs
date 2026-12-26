@@ -31,7 +31,8 @@ use crate::{
     covers::Covers,
     model::{
         DEVICE_INTERFACE, DeviceRegistry, DeviceState, PropMap, TransportState,
-        affects_source_list, cover_from_bluez, diff_playable, status_from_avrcp, track_from_bluez,
+        affects_source_list, cover_from_bluez, diff_playable, is_media_control, status_from_avrcp,
+        track_from_bluez,
     },
     push::DaemonPush,
     recent::Recent,
@@ -49,6 +50,8 @@ const ACTIVATION_SETTLES: Duration = Duration::from_millis(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long after connecting the phone's audio, and then its player, may take.
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a phone may take to say that it has moved.
+const SEEK_TIMEOUT: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const ABSOLUTE_VOLUME_MAX: u16 = 127;
 /// The same for the volume control service that comes with LE Audio.
@@ -239,7 +242,10 @@ impl BluetoothHandler {
         for (path, interfaces) in objects {
             for (interface, props) in interfaces {
                 match interface.as_str() {
-                    PLAYER_INTERFACE => self.handle_player_change(path.as_str(), props).await,
+                    PLAYER_INTERFACE => {
+                        self.look_at_player(path.as_str()).await;
+                        self.handle_player_change(path.as_str(), props).await;
+                    }
                     TRANSPORT_INTERFACE => {
                         self.handle_transport_added(path.as_str(), props).await;
                     }
@@ -605,6 +611,31 @@ impl BluetoothHandler {
         self.handle_transport_state(path, &source, props).await;
     }
 
+    /// Find out whether the position of a player can be set. LE Audio has that,
+    /// but `BlueZ` itself does not offer it as of 5.86.
+    async fn look_at_player(&self, path: &str) {
+        if !is_media_control(path) {
+            return;
+        }
+        let xml = async {
+            zbus::fdo::IntrospectableProxy::builder(&self.system_bus)
+                .destination(BLUEZ_SERVICE)
+                .path(path.to_owned())
+                .build()
+                .await?
+                .introspect()
+                .await
+                .map_err(zbus::Error::from)
+        };
+        match xml.await {
+            Ok(xml) if position_is_writable(&xml) => {
+                self.registry.lock().await.set_seekable(path);
+            }
+            Ok(_) => {}
+            Err(err) => tracing::debug!(%err, "cannot look at the player"),
+        }
+    }
+
     async fn player_properties(&self, path: &str) -> anyhow::Result<PropMap> {
         let proxy = zbus::fdo::PropertiesProxy::builder(&self.system_bus)
             .destination(BLUEZ_SERVICE)
@@ -807,6 +838,27 @@ impl SourceHandler for BluetoothHandler {
         Ok(())
     }
 
+    async fn seek(&self, source: &SourceId, position: Duration) -> CoreResult<()> {
+        let refused = || unsupported(source, "seek");
+        let path = self
+            .player_path_for_source(source)
+            .await
+            .ok_or_else(refused)?;
+        let player = self.player_proxy(&path).await.map_err(|_| refused())?;
+        let target = u32::try_from(position.as_millis()).map_err(|_| refused())?;
+        if let Err(err) = player.set_position(target).await {
+            tracing::debug!(%err, %source, "the phone does not seek");
+            return Err(refused());
+        }
+        // The daemon asks for the position next, so let the phone get there.
+        wait_until(SEEK_TIMEOUT, async || {
+            let now = player.position().await;
+            now.is_ok_and(|now| now.abs_diff(target) < 2000)
+        })
+        .await;
+        Ok(())
+    }
+
     async fn position(&self, source: &SourceId) -> CoreResult<Duration> {
         let Some(path) = self.player_path_for_source(source).await else {
             return Ok(Duration::ZERO);
@@ -817,6 +869,15 @@ impl SourceHandler for BluetoothHandler {
         let ms = proxy.position().await.unwrap_or(0);
         Ok(Duration::from_millis(u64::from(ms)))
     }
+}
+
+/// Whether the introspection data of a player says that one can set where it is.
+fn position_is_writable(xml: &str) -> bool {
+    xml.split("<property ")
+        .filter_map(|rest| rest.split('>').next())
+        .any(|property| {
+            property.contains("name=\"Position\"") && property.contains("access=\"readwrite\"")
+        })
 }
 
 /// A volume from 0 to 1 in the steps of a transport.
@@ -1013,6 +1074,7 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
                         }
                         PLAYER_INTERFACE => {
                             handler.registry.lock().await.upsert_player(path.clone());
+                            handler.look_at_player(&path).await;
                             handler.handle_player_change(&path, &owned).await;
                         }
                         TRANSPORT_INTERFACE => {
@@ -1089,6 +1151,20 @@ mod tests {
     use super::*;
 
     const TRANSPORT: &str = "/org/bluez/hci0/dev_1/fd0";
+
+    #[test]
+    fn a_position_that_can_be_set_is_recognised() {
+        let xml = |access: &str| {
+            format!(
+                "<interface name=\"org.bluez.MediaPlayer1\">\
+                 <property name=\"Repeat\" type=\"s\" access=\"readwrite\"></property>\
+                 <property name=\"Position\" type=\"u\" access=\"{access}\"></property></interface>"
+            )
+        };
+        assert!(position_is_writable(&xml("readwrite")));
+        assert!(!position_is_writable(&xml("read")));
+        assert!(!position_is_writable(""));
+    }
 
     #[test]
     fn the_volume_has_the_steps_of_the_transport() {

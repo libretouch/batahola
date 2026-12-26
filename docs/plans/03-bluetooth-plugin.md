@@ -145,6 +145,8 @@ BlueZ's experimental interfaces. To this plugin it is another kind of
   phone's.
 - Transport control and metadata come from the media control service
   (`mcp_gmcs/playerN`). An AVRCP player of the same phone is ignored then.
+- The position can be set, if `BlueZ` offers `Position` as writable. BlueZ 5.86
+  does not without a patch; AVRCP has nothing of the kind.
 - There are no covers.
 
 This has not been tried with a phone yet. In particular, a phone might send

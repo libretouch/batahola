@@ -184,20 +184,21 @@ impl DeviceState {
 
     /// The [`SourceDescriptor`] this device advertises.
     ///
-    /// `controllable` is whether it has a player that takes commands. `BlueZ`
+    /// `player` is what takes its commands, if anything does. `BlueZ`
     /// makes one only for a device whose AVRCP record says so. That is as much
     /// as can be known: the feature bits of a player are the same for every
     /// app on Android, whether the app can skip or not.
     #[must_use]
-    pub fn descriptor(&self, available: bool, controllable: bool) -> SourceDescriptor {
+    pub fn descriptor(&self, available: bool, player: PlayerKind) -> SourceDescriptor {
         let mut capabilities = SourceCapabilities::PLAY
             | SourceCapabilities::PAUSE
             | SourceCapabilities::OWN_VOLUME
             | SourceCapabilities::REMOTE_DRIVEN;
         capabilities.set(
             SourceCapabilities::NEXT | SourceCapabilities::PREVIOUS,
-            controllable,
+            player != PlayerKind::None,
         );
+        capabilities.set(SourceCapabilities::SEEK, player == PlayerKind::Seekable);
         capabilities.set(SourceCapabilities::DISCONNECTED, !available);
 
         let format = StreamFormat {
@@ -226,6 +227,17 @@ impl DeviceState {
 /// a transport after the local endpoint, here the published audio capability
 /// of a sink.
 const LE_AUDIO_SINK_UUID: &str = "00002bc9-0000-1000-8000-00805f9b34fb";
+
+/// What can be done with the player of a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerKind {
+    /// There is none.
+    None,
+    /// It takes commands, but only tells where it is: AVRCP.
+    Skips,
+    /// It can also be told where to go: the media control service.
+    Seekable,
+}
 
 /// One `org.bluez.MediaTransport1`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -288,6 +300,8 @@ pub struct DeviceRegistry {
     /// associate one with the other without an extra property lookup.
     /// Each with its last known `Status`, if it has reported one.
     players: HashMap<String, Option<PlaybackStatus>>,
+    /// Those of them whose position can be set.
+    seekable: HashSet<String>,
     /// `MediaTransport1` objects, nested below their device just like
     /// AVRCP players. Their writable `Volume` property is Bluetooth absolute
     /// volume, or the volume control service with LE Audio.
@@ -315,6 +329,7 @@ impl DeviceRegistry {
     pub fn clear(&mut self) {
         self.devices.clear();
         self.players.clear();
+        self.seekable.clear();
         self.transports.clear();
         self.low_energy.clear();
     }
@@ -376,6 +391,7 @@ impl DeviceRegistry {
         self.low_energy.remove(path);
         let prefix = format!("{path}/");
         self.players.retain(|p, _| !p.starts_with(&prefix));
+        self.seekable.retain(|p| !p.starts_with(&prefix));
         self.transports.retain(|p, _| !p.starts_with(&prefix));
     }
 
@@ -386,6 +402,20 @@ impl DeviceRegistry {
 
     pub fn remove_player(&mut self, path: &str) {
         self.players.remove(path);
+        self.seekable.remove(path);
+    }
+
+    /// Note that the position of the player at `path` can be set.
+    pub fn set_seekable(&mut self, path: &str) {
+        self.seekable.insert(path.to_owned());
+    }
+
+    fn player_kind(&self, device_path: &str) -> PlayerKind {
+        match self.player_for_device(device_path) {
+            None => PlayerKind::None,
+            Some(player) if self.seekable.contains(player) => PlayerKind::Seekable,
+            Some(_) => PlayerKind::Skips,
+        }
     }
 
     /// Record a transport, without disturbing a `State` already known for it —
@@ -602,9 +632,7 @@ impl DeviceRegistry {
     pub fn sources(&self) -> Vec<SourceDescriptor> {
         self.offered()
             .into_iter()
-            .map(|(path, state, available)| {
-                state.descriptor(available, self.player_for_device(path).is_some())
-            })
+            .map(|(path, state, available)| state.descriptor(available, self.player_kind(path)))
             .collect()
     }
 
@@ -614,14 +642,14 @@ impl DeviceRegistry {
         self.offered()
             .into_iter()
             .filter(|(path, _, available)| *available && Some(*path) != except)
-            .map(|(path, state, _)| state.descriptor(true, self.player_for_device(path).is_some()))
+            .map(|(path, state, _)| state.descriptor(true, self.player_kind(path)))
             .collect()
     }
 }
 
 /// Whether the player at `path` is the media control service of LE Audio.
 /// `BlueZ` names players after the profile: `mcp_gmcs/player0`, `avrcp/player0`.
-fn is_media_control(path: &str) -> bool {
+pub fn is_media_control(path: &str) -> bool {
     path.rsplit('/')
         .nth(1)
         .is_some_and(|profile| profile.starts_with("mcp"))
@@ -789,7 +817,7 @@ mod tests {
         let state = DeviceState::from_properties(&device_props());
         assert!(state.is_playable());
 
-        let descriptor = state.descriptor(true, true);
+        let descriptor = state.descriptor(true, PlayerKind::Skips);
         let caps = descriptor.capabilities();
         assert!(caps.contains(SourceCapabilities::PLAY));
         assert!(caps.contains(SourceCapabilities::PAUSE));
@@ -809,7 +837,8 @@ mod tests {
         // minutes and then glitches once the drift accumulates — see
         // `ClockClass::RemoteClocked`'s own docs.
         let state = DeviceState::from_properties(&device_props());
-        let format = StreamFormat::try_from(state.descriptor(true, true).format).unwrap();
+        let format =
+            StreamFormat::try_from(state.descriptor(true, PlayerKind::Skips).format).unwrap();
         assert_eq!(format.clock, ClockClass::RemoteClocked);
     }
 
@@ -1249,6 +1278,7 @@ mod tests {
         let (avrcp, mcp) = ("/a/avrcp/player0", "/a/mcp_gmcs/player1");
         let mut registry = DeviceRegistry::default();
         registry.upsert_device("/a", paired("a", "a"));
+        registry.apply_device_properties("/a", &delta(&[("Connected", value(true))]));
         registry.upsert_player(mcp);
         // Better than none.
         assert!(registry.is_player_used(mcp));
@@ -1256,7 +1286,12 @@ mod tests {
         assert_eq!(registry.player_for_device("/a"), Some(avrcp));
         assert!(!registry.is_player_used(mcp));
 
+        registry.set_seekable(mcp);
+        assert_eq!(registry.player_kind("/a"), PlayerKind::Skips);
         registry.apply_transport_uuid("/a/fd0", LE_AUDIO_SINK_UUID);
+        assert_eq!(registry.player_kind("/a"), PlayerKind::Seekable);
+        let phone = registry.sources().remove(0);
+        assert!(phone.capabilities().contains(SourceCapabilities::SEEK));
         assert_eq!(registry.player_for_device("/a"), Some(mcp));
         assert!(!registry.is_player_used(avrcp));
     }

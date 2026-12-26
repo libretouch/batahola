@@ -27,6 +27,10 @@ pub trait MediaPlayer1 {
     /// Position within the current track, in milliseconds.
     #[zbus(property)]
     fn position(&self) -> zbus::Result<u32>;
+
+    /// Only for a player of LE Audio, and only where `BlueZ` lets one.
+    #[zbus(property)]
+    fn set_position(&self, position: u32) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(interface = "org.bluez.Device1", default_service = "org.bluez")]
