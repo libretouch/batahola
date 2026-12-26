@@ -146,7 +146,7 @@ Tested in CI, and in use on a SoundTouch 20 with the PipeWire backend:
 | PipeWire backend | node registry, per-channel linking, gain, match resolution |
 | Bluetooth A2DP plugin | discovery, AVRCP transport, metadata, connecting to recent devices |
 | Aux plugin | selectable source + level-based activation |
-| HTTP streaming plugin | internet radio: online directory, own stations, HTTP fetch + decode, own PipeWire node; a DLNA renderer, so that apps and home automation can send something to play, and that browses the media servers on the network |
+| HTTP streaming plugin | internet radio: online directory, own stations, the current track if the station tells, HTTP fetch + decode, own PipeWire node; a DLNA renderer, so that apps and home automation can send something to play, and that browses the media servers on the network |
 | HTTP control surface | REST + embedded web UI, without authentication; for development only |
 
 **Known gaps:**

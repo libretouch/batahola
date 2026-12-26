@@ -32,7 +32,7 @@ pub struct HttpFile {
 
 impl HttpFile {
     pub fn open(client: Client, url: &str) -> Result<Self, Error> {
-        let body = decode::open(&client, url)?;
+        let body = decode::open(&client, url, false)?;
         let ranges = body
             .headers()
             .get(header::ACCEPT_RANGES)

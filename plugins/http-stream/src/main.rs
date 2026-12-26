@@ -17,6 +17,7 @@ mod decode;
 mod descriptor;
 mod directory;
 mod handler;
+mod icy;
 mod library;
 mod playback;
 mod renderer;

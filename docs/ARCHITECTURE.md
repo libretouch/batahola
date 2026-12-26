@@ -202,6 +202,15 @@ sends events to no others, asks no others for
 their contents, and refuses requests that a web page could make from
 a visitor's browser. `enabled = false` in the plugin's settings turns it off.
 
+### What a station plays
+
+Many stations send the current track along with the audio, as a line of text at
+regular intervals. The plugin asks for it, takes it out of the stream, and
+reports it once the audio that it came with is played rather than when it
+arrives. The line is split at its first ` - ` into artist and title, which is a
+convention and no more. `batahola:station` then has the station's name, so that
+a player can show it as well, and name a preset after it.
+
 ### Covers are addresses, and can be left out
 
 Batahola passes on where a cover or station logo is (`mpris:artUrl`) and never

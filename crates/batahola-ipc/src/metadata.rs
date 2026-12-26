@@ -31,6 +31,8 @@ pub const KEY_SOURCE_ID: &str = "batahola:sourceId";
 /// entry. Present only on containers, and only in browse or search results.
 pub const KEY_CONTAINER_PATH: &str = "batahola:containerPath";
 
+/// Batahola extension: the radio station; see `TrackMetadata::station`.
+pub const KEY_STATION: &str = "batahola:station";
 pub const KEY_COMMENT: &str = "xesam:comment";
 pub const KEY_URL: &str = "xesam:url";
 /// Batahola extension: present and true on browse entries the user may
@@ -77,6 +79,7 @@ pub fn encode(meta: &TrackMetadata) -> MetadataMap {
         meta.artwork_uri.as_ref().filter(|_| ARTWORK),
     );
     put_str(&mut map, KEY_CONTAINER_PATH, meta.container_path.as_ref());
+    put_str(&mut map, KEY_STATION, meta.station.as_ref());
     put_str(&mut map, KEY_COMMENT, meta.comment.as_ref());
     put_str(&mut map, KEY_URL, meta.url.as_ref());
     if meta.writable {
@@ -139,6 +142,7 @@ pub fn decode(map: &MetadataMap) -> TrackMetadata {
         duration,
         artwork_uri: get_string(map, KEY_ART_URL).filter(|_| ARTWORK),
         container_path: get_string(map, KEY_CONTAINER_PATH),
+        station: get_string(map, KEY_STATION),
         comment: get_string(map, KEY_COMMENT),
         url: get_string(map, KEY_URL),
         writable: map
@@ -171,6 +175,7 @@ mod tests {
             duration: Some(Duration::from_millis(218_500)),
             artwork_uri: ARTWORK.then(|| "http://localhost:8080/art/1".into()),
             container_path: None,
+            station: Some("Radio".into()),
             comment: Some("Remastered".into()),
             url: Some("file:///music/cohen/suzanne.flac".into()),
             writable: true,

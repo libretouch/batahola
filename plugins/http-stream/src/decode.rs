@@ -27,8 +27,12 @@ use symphonia::core::{
     meta::MetadataOptions,
     units::{Time, TimeBase},
 };
+use tokio::sync::mpsc::UnboundedSender;
 
-use crate::ring::{self, Samples};
+use crate::{
+    icy::{self, OnAir},
+    ring::{self, Samples},
+};
 
 /// The station's actual encoding, learned from its first decoded packet —
 /// see `descriptor.rs` for why the registered format is only a placeholder
@@ -50,6 +54,9 @@ pub struct DecodeSettings {
     pub buffer_ms: u32,
 }
 
+/// What is on from the moment that this many samples have been played.
+pub type Announcement = (u64, OnAir);
+
 /// Spawn the fetch-and-decode thread for `url`.
 ///
 /// `format_tx` receives exactly one message: the station's format once the
@@ -58,16 +65,19 @@ pub struct DecodeSettings {
 /// reconnect behaviour below — because by then the caller has already moved
 /// on to serving audio and has nothing sensible to do with a second error on
 /// the same channel.
+///
+/// `on_air` receives what the station says is on, whenever that changes.
 pub fn spawn(
     url: String,
     settings: DecodeSettings,
     ring: Samples,
     stop: Arc<AtomicBool>,
     format_tx: tokio::sync::oneshot::Sender<Result<Format, Error>>,
+    on_air: UnboundedSender<Announcement>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("http-stream-decode".into())
-        .spawn(move || run(&url, &settings, &ring, &stop, format_tx))
+        .spawn(move || run(&url, &settings, &ring, &stop, format_tx, &on_air))
         .expect("failed to spawn the decode thread")
 }
 
@@ -77,12 +87,13 @@ fn run(
     ring: &Samples,
     stop: &Arc<AtomicBool>,
     format_tx: tokio::sync::oneshot::Sender<Result<Format, Error>>,
+    on_air: &UnboundedSender<Announcement>,
 ) {
     let mut format_tx = Some(format_tx);
     let mut attempt = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
-        match connect_and_probe(url, settings, stop) {
+        match connect_and_probe(url, settings, ring, stop, on_air) {
             Ok(mut session) => {
                 attempt = 0;
                 let capacity = ring::capacity(
@@ -165,10 +176,14 @@ pub struct Session {
 pub fn open(
     client: &reqwest::blocking::Client,
     url: &str,
+    ask_what_is_on: bool,
 ) -> Result<reqwest::blocking::Response, Error> {
     let get = |url: &str| {
-        client
-            .get(url)
+        let mut request = client.get(url);
+        if ask_what_is_on {
+            request = request.header(icy::REQUEST.0, icy::REQUEST.1);
+        }
+        request
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|err| Error::Audio(format!("connecting to {url}: {err}")))
@@ -238,17 +253,26 @@ pub fn client(settings: &DecodeSettings) -> Result<reqwest::blocking::Client, Er
 fn connect_and_probe(
     url: &str,
     settings: &DecodeSettings,
+    ring: &Samples,
     stop: &Arc<AtomicBool>,
+    on_air: &UnboundedSender<Announcement>,
 ) -> Result<Session, Error> {
     let client = client(settings)?;
+    let response = open(&client, url, true)?;
+    let interval = icy::interval(response.headers());
 
     // Reading what is no longer wanted takes the processor from what plays.
     let stream = Stoppable {
-        stream: open(&client, url)?,
+        stream: response,
         stop: Arc::clone(stop),
     };
+    let (ring, on_air) = (Arc::clone(ring), on_air.clone());
+    let audio = icy::Audio::new(stream, interval, move |what| {
+        // It belongs to audio that has yet to be decoded and queued.
+        let _ = on_air.send((ring::lock(&ring).end(), what));
+    });
 
-    Session::open(Box::new(ReadOnlySource::new(stream)), url)
+    Session::open(Box::new(ReadOnlySource::new(audio)), url)
 }
 
 impl Session {
