@@ -435,6 +435,15 @@ impl SourceHandler for RadioHandler {
         Ok(())
     }
 
+    async fn previous(&self, source: &SourceId) -> Result<()> {
+        let renderer = self.renderer(source).ok_or_else(|| Error::Unsupported {
+            source_id: source.clone(),
+            capability: "previous",
+        })?;
+        renderer.previous();
+        Ok(())
+    }
+
     async fn seek(&self, source: &SourceId, position: Duration) -> Result<()> {
         let renderer = self.renderer(source).ok_or_else(|| Error::Unsupported {
             source_id: source.clone(),

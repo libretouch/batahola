@@ -166,6 +166,10 @@ impl Renderer {
         self.player.tell(Action::Next);
     }
 
+    pub fn previous(&self) {
+        self.player.tell(Action::Previous);
+    }
+
     pub fn seek(&self, source: &SourceId, position: Duration) -> Result<()> {
         if !self.player.state.borrow().can_seek() {
             return Err(Error::Unsupported {

@@ -535,6 +535,8 @@ impl ControlService {
 
     async fn previous(&self) {
         self.0.daemon.control_previous().await;
+        // Perhaps to the beginning of the same track.
+        self.0.moved.notify_one();
     }
 
     async fn seek(&self, position_us: u64) {

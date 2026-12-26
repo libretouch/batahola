@@ -497,8 +497,7 @@ impl Service {
             "Pause" => Action::Pause,
             "Stop" => Action::Stop,
             "Next" => Action::Next,
-            // There is no list to go back in, only the beginning of the track.
-            "Previous" => Action::Seek(std::time::Duration::ZERO),
+            "Previous" => Action::Previous,
             "Seek" => match argument("Unit") {
                 "REL_TIME" | "ABS_TIME" => Action::Seek(
                     xml::parse_time(argument("Target")).ok_or(Refusal::IllegalSeekTarget)?,

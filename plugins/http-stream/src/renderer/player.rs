@@ -33,6 +33,9 @@ const SILENCE: Duration = Duration::from_millis(60);
 /// Silence at the beginning of a node: the daemon fades it in, which would
 /// swallow the first word of a spoken announcement.
 const LEAD_IN_MS: u32 = 500;
+/// Up to here into a track, going back means the track before it, and later
+/// the beginning of this one.
+const RESTART: Duration = Duration::from_secs(3);
 /// How often to look whether a track has ended.
 const TICK: Duration = Duration::from_millis(200);
 
@@ -63,6 +66,9 @@ pub struct State {
     pub failed: bool,
     pub media: Option<Media>,
     pub next: Option<Media>,
+    /// Only known for what was chosen on this device; other devices keep
+    /// their lists to themselves.
+    pub previous: Option<Media>,
     pub info: Option<Info>,
     pub timeline: Option<Timeline>,
 }
@@ -120,10 +126,17 @@ pub enum Refusal {
 pub enum Action {
     SetMedia(Option<Media>),
     SetNext(Option<Media>),
+    /// What is before and after the current media in a list on this device.
+    /// Has to come again whenever the player has moved to one of them.
+    SetAround {
+        previous: Option<Box<Media>>,
+        next: Option<Media>,
+    },
     Play,
     Pause,
     Stop,
     Next,
+    Previous,
     Seek(Duration),
     /// Other media is about to be set, so do not begin with these.
     Hold,
@@ -172,6 +185,10 @@ impl Player {
             current: None,
             output: None,
             active: false,
+            sought_from: None,
+            listed: false,
+            moved: false,
+            told: Skips::default(),
         };
         tokio::spawn(task.run(messages));
         Self { inbox, state: seen }
@@ -210,6 +227,13 @@ enum Following {
     Queued(Current, u64),
 }
 
+/// Which ways the daemon can skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Skips {
+    previous: bool,
+    next: bool,
+}
+
 struct Output {
     ring: Samples,
     format: Format,
@@ -235,6 +259,15 @@ struct Task {
     current: Option<Current>,
     output: Option<Output>,
     active: bool,
+    /// Start and base of the timeline before a seek that is not done yet.
+    sought_from: Option<(Duration, u64)>,
+
+    /// Whether [`Action::SetAround`] supplies what is around the media.
+    listed: bool,
+    /// Whether it has yet to do so for the current media.
+    moved: bool,
+    /// What the daemon knows.
+    told: Skips,
 }
 
 impl Task {
@@ -273,6 +306,7 @@ impl Task {
         match action {
             Action::SetMedia(None) => {
                 self.stop().await;
+                self.unlist();
                 self.state.send_modify(|state| *state = State::default());
             }
             Action::SetMedia(media) => {
@@ -280,6 +314,7 @@ impl Task {
                     self.stop().await;
                 }
                 self.following = Following::None;
+                self.unlist();
                 self.state.send_modify(|state| {
                     state.media = media;
                     state.next = None;
@@ -297,19 +332,15 @@ impl Task {
                 }
             }
             Action::SetNext(next) => {
-                if !matches!(self.following, Following::Queued(..)) {
-                    self.following = Following::None;
-                }
-                let before = self.state.borrow().next.is_some();
-                let now = next.is_some();
-                self.state.send_modify(|state| state.next = next);
-                self.open_next();
-                let info = self.state.borrow().info;
-                if let Some(info) = info.filter(|_| now != before)
-                    && let Err(err) = self.describe(info).await
-                {
-                    tracing::warn!(%err, "cannot describe the track");
-                }
+                self.unlist();
+                self.set_next(next).await;
+            }
+            Action::SetAround { previous, next } => {
+                self.listed = true;
+                self.moved = false;
+                self.state
+                    .send_modify(|state| state.previous = previous.map(|media| *media));
+                self.set_next(next).await;
             }
             Action::Play => match transport {
                 Transport::NoMedia => return Err(Refusal::TransitionNotAvailable),
@@ -336,11 +367,25 @@ impl Task {
                     return Err(Refusal::TransitionNotAvailable);
                 };
                 self.following = Following::None;
-                self.state.send_modify(|state| {
-                    state.media = Some(next);
-                    state.next = None;
-                });
+                self.move_to(next);
                 self.start().await;
+            }
+            Action::Previous => {
+                let (previous, position, seekable) = {
+                    let state = self.state.borrow();
+                    (state.previous.clone(), state.position(), state.can_seek())
+                };
+                let restarts = seekable
+                    && matches!(transport, Transport::Playing | Transport::Paused)
+                    && position > RESTART;
+                match previous {
+                    Some(previous) if !restarts => {
+                        self.following = Following::None;
+                        self.move_to(previous);
+                        self.start().await;
+                    }
+                    _ => return self.seek(Duration::ZERO).await,
+                }
             }
             Action::Seek(position) => return self.seek(position).await,
             Action::Hold => self.starting = None,
@@ -355,6 +400,50 @@ impl Task {
             }
         }
         Ok(())
+    }
+
+    async fn set_next(&mut self, next: Option<Media>) {
+        if !matches!(self.following, Following::Queued(..)) {
+            self.following = Following::None;
+        }
+        self.state.send_modify(|state| state.next = next);
+        self.open_next();
+        let info = self.state.borrow().info;
+        if let Some(info) = info.filter(|info| self.skips(*info) != self.told)
+            && let Err(err) = self.describe(info).await
+        {
+            tracing::warn!(%err, "cannot describe the track");
+        }
+    }
+
+    /// Make `media`, which was before or after the current one, the current
+    /// one. What is around it is not known until the list tells.
+    fn move_to(&mut self, media: Media) {
+        self.moved = self.listed;
+        self.state.send_modify(|state| {
+            state.media = Some(media);
+            state.next = None;
+            state.previous = None;
+        });
+    }
+
+    /// The current media is in no list of this device any more.
+    fn unlist(&mut self) {
+        self.listed = false;
+        self.moved = false;
+        self.state.send_modify(|state| state.previous = None);
+    }
+
+    fn skips(&self, info: Info) -> Skips {
+        let state = self.state.borrow();
+        // The list is about to tell: until then nothing changes, or buttons
+        // would vanish for a moment with every track.
+        Skips {
+            previous: info.seekable
+                || state.previous.is_some()
+                || (self.moved && self.told.previous),
+            next: state.next.is_some() || (self.moved && self.told.next),
+        }
     }
 
     fn pause_ring(&self, paused: bool) {
@@ -509,6 +598,7 @@ impl Task {
             format: info.format,
         };
         self.current = Some(track);
+        self.sought_from = None;
 
         self.describe(info).await?;
         if !self.active {
@@ -543,9 +633,11 @@ impl Task {
     }
 
     /// Tell the daemon what the current track is and what can be done with it.
-    async fn describe(&self, info: Info) -> Result<()> {
+    async fn describe(&mut self, info: Info) -> Result<()> {
+        let skips = self.skips(info);
+        self.told = skips;
         let context = self.context()?;
-        let (metadata, has_next) = {
+        let metadata = {
             let state = self.state.borrow();
             let mut metadata = state
                 .media
@@ -554,7 +646,7 @@ impl Task {
                 .unwrap_or_default();
             metadata.source = Some(self.source.clone());
             metadata.duration = info.duration.or(metadata.duration);
-            (metadata, state.next.is_some())
+            metadata
         };
         self.sources
             .set_renderer(
@@ -563,7 +655,7 @@ impl Task {
                     &self.display_name,
                     descriptor::stream_format(info.format),
                     info.seekable,
-                    has_next,
+                    skips,
                 ),
             )
             .await
@@ -603,6 +695,7 @@ impl Task {
                 self.open_next();
             }
             Event::Sought { position, base } => {
+                self.sought_from = None;
                 self.state.send_modify(|state| {
                     if let Some(timeline) = &mut state.timeline {
                         timeline.start = *position;
@@ -611,7 +704,17 @@ impl Task {
                 });
                 self.pause_ring(self.transport() == Transport::Paused);
             }
-            Event::NotSought => self.pause_ring(self.transport() == Transport::Paused),
+            Event::NotSought => {
+                if let Some((start, base)) = self.sought_from.take() {
+                    self.state.send_modify(|state| {
+                        if let Some(timeline) = &mut state.timeline {
+                            timeline.start = start;
+                            timeline.base = base;
+                        }
+                    });
+                }
+                self.pause_ring(self.transport() == Transport::Paused);
+            }
         }
     }
 
@@ -650,18 +753,18 @@ impl Task {
     }
 
     /// The next media is the current one from here on.
-    fn advance(&self) {
-        self.state.send_modify(|state| {
-            if let Some(next) = state.next.take() {
-                state.media = Some(next);
-            }
-        });
+    fn advance(&mut self) {
+        let next = self.state.borrow().next.clone();
+        if let Some(next) = next {
+            self.move_to(next);
+        }
     }
 
     /// The queued track is being heard already.
     async fn go_on(&mut self, track: Current, base: u64) {
         let info = track.track.info;
         self.current = Some(track);
+        self.sought_from = None;
         self.advance();
         self.state.send_modify(|state| {
             state.info = Some(info);
@@ -695,6 +798,17 @@ impl Task {
         }
         // Opened again once the end comes near again.
         self.following = Following::None;
+        // Already there for everyone who asks, while the track is still on
+        // its way.
+        let mut from = None;
+        self.state.send_modify(|state| {
+            if let Some(timeline) = &mut state.timeline {
+                from = Some((timeline.start, timeline.base));
+                timeline.start = position;
+                timeline.base = u64::MAX;
+            }
+        });
+        self.sought_from = self.sought_from.or(from);
         if transport == Transport::Playing {
             self.pause_ring(true);
             tokio::time::sleep(SILENCE).await;
@@ -727,14 +841,19 @@ async fn output(format: Format) -> Result<Output> {
 
 /// The source before anything has been sent to it.
 pub fn idle_source(display_name: &str) -> SourceDescriptor {
-    describe_source(display_name, descriptor::placeholder_format(), false, false)
+    describe_source(
+        display_name,
+        descriptor::placeholder_format(),
+        false,
+        Skips::default(),
+    )
 }
 
 fn describe_source(
     display_name: &str,
     format: StreamFormat,
     seekable: bool,
-    has_next: bool,
+    skips: Skips,
 ) -> SourceDescriptor {
     let mut capabilities = SourceCapabilities::PLAY
         | SourceCapabilities::PAUSE
@@ -742,7 +861,8 @@ fn describe_source(
         | SourceCapabilities::BROWSE
         | SourceCapabilities::REMOTE_DRIVEN;
     capabilities.set(SourceCapabilities::SEEK, seekable);
-    capabilities.set(SourceCapabilities::NEXT, has_next);
+    capabilities.set(SourceCapabilities::NEXT, skips.next);
+    capabilities.set(SourceCapabilities::PREVIOUS, skips.previous);
     debug_assert_eq!(format.clock, ClockClass::Clockless);
     SourceDescriptor {
         id: SOURCE.to_owned(),
