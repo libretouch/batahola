@@ -461,12 +461,22 @@ impl BluetoothHandler {
             .get("Status")
             .and_then(|v| v.try_clone().ok())
             .and_then(|v| String::try_from(v).ok())
-            && let Err(err) = self
-                .push
-                .report_status(&source_id, status_from_avrcp(&status))
-                .await
+            .map(|status| status_from_avrcp(&status))
         {
-            tracing::warn!(%err, %source_id, "report_status failed");
+            let resumed = self
+                .registry
+                .lock()
+                .await
+                .apply_player_status(player_path, status);
+            // Before the report: the daemon ignores the status of a source
+            // that does not hold the audio path.
+            if resumed && self.settings.auto_activate && !self.push.is_active(&source_id).await {
+                tracing::info!(%source_id, "the phone plays again into its open stream");
+                self.claim_path(&source_id).await;
+            }
+            if let Err(err) = self.push.report_status(&source_id, status).await {
+                tracing::warn!(%err, %source_id, "report_status failed");
+            }
         }
 
         if let Some(track) = changed
@@ -547,10 +557,9 @@ impl BluetoothHandler {
     ///
     /// A phone that stays connected while the speaker is in standby produces
     /// no device or transport arrival for [`Self::reconcile`] to notice, so
-    /// this is the only signal that someone pressed play over there. AVRCP
-    /// `Status` cannot stand in for it: the daemon ignores status reports
-    /// from a source that is not currently active, which in standby is all
-    /// of them.
+    /// this is the signal that someone pressed play over there. Only when the
+    /// stream is still open from before does it stay away; then the player's
+    /// `Status` tells, see [`DeviceRegistry::apply_player_status`].
     ///
     /// See [`TransportState::is_streaming`] for why `Pending` has to count.
     async fn handle_transport_state(
