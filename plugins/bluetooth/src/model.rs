@@ -273,7 +273,8 @@ pub struct DeviceRegistry {
     /// AVRCP player object paths. BlueZ nests a device's player under the
     /// device's own path (`.../dev_AA_BB_.../player0`), which is what lets us
     /// associate one with the other without an extra property lookup.
-    players: HashSet<String>,
+    /// Each with its last known `Status`, if it has reported one.
+    players: HashMap<String, Option<PlaybackStatus>>,
     /// A2DP `MediaTransport1` objects, nested below their device just like
     /// AVRCP players, each with its last known `State`. Their writable
     /// `Volume` property is Bluetooth absolute volume.
@@ -352,12 +353,13 @@ impl DeviceRegistry {
     pub fn remove_device(&mut self, path: &str) {
         self.devices.remove(path);
         let prefix = format!("{path}/");
-        self.players.retain(|p| !p.starts_with(&prefix));
+        self.players.retain(|p, _| !p.starts_with(&prefix));
         self.transports.retain(|p, _| !p.starts_with(&prefix));
     }
 
+    /// Record a player, without disturbing a `Status` already known for it.
     pub fn upsert_player(&mut self, path: impl Into<String>) {
-        self.players.insert(path.into());
+        self.players.entry(path.into()).or_default();
     }
 
     pub fn remove_player(&mut self, path: &str) {
@@ -384,6 +386,22 @@ impl DeviceRegistry {
         state.is_streaming() && !previous.is_some_and(TransportState::is_streaming)
     }
 
+    /// Record a player's `Status`, returning whether the phone has started to
+    /// play again into a stream that was still open.
+    ///
+    /// A phone keeps its stream for a few seconds after a pause. Pressing play
+    /// in that time leaves the transport as it is, so
+    /// [`Self::apply_transport_state`] has nothing to notice. A player whose
+    /// status was not known before has not been seen to start.
+    pub fn apply_player_status(&mut self, path: &str, status: PlaybackStatus) -> bool {
+        let previous = self.players.insert(path.to_owned(), Some(status)).flatten();
+        status == PlaybackStatus::Playing
+            && previous.is_some_and(|previous| previous != PlaybackStatus::Playing)
+            && self
+                .device_for_player(path)
+                .is_some_and(|(device, _)| self.is_streaming(device))
+    }
+
     /// Take in every object BlueZ has, in whatever order it lists them.
     pub fn load(&mut self, objects: &zbus::fdo::ManagedObjects) {
         for (path, interfaces) in objects {
@@ -392,7 +410,12 @@ impl DeviceRegistry {
                     DEVICE_INTERFACE => {
                         self.upsert_device(path.to_string(), DeviceState::from_properties(props));
                     }
-                    "org.bluez.MediaPlayer1" => self.upsert_player(path.to_string()),
+                    "org.bluez.MediaPlayer1" => {
+                        self.upsert_player(path.to_string());
+                        if let Some(status) = get_string(props, "Status") {
+                            self.apply_player_status(path, status_from_avrcp(&status));
+                        }
+                    }
                     "org.bluez.MediaTransport1" => {
                         self.upsert_transport(path.to_string());
                         if let Some(state) = get_string(props, "State") {
@@ -429,7 +452,7 @@ impl DeviceRegistry {
 
     #[must_use]
     pub fn player_paths(&self) -> Vec<String> {
-        self.players.iter().cloned().collect()
+        self.players.keys().cloned().collect()
     }
 
     #[must_use]
@@ -444,7 +467,7 @@ impl DeviceRegistry {
     pub fn player_for_device(&self, device_path: &str) -> Option<&str> {
         let prefix = format!("{device_path}/");
         self.players
-            .iter()
+            .keys()
             .find(|p| p.starts_with(&prefix))
             .map(String::as_str)
     }
@@ -942,6 +965,29 @@ mod tests {
         registry.apply_transport_state(transport_path, TransportState::Idle);
 
         assert!(registry.apply_transport_state(transport_path, TransportState::Active));
+    }
+
+    #[test]
+    fn playing_again_counts_only_while_the_stream_is_still_open() {
+        use PlaybackStatus::{Paused, Playing};
+        let mut registry = DeviceRegistry::default();
+        let (device, player, transport) = ("/a/dev_AA", "/a/dev_AA/player0", "/a/dev_AA/fd0");
+        registry.upsert_device(device, DeviceState::from_properties(&device_props()));
+        registry.upsert_player(player);
+        registry.apply_transport_state(transport, TransportState::Active);
+
+        assert!(
+            !registry.apply_player_status(player, Playing),
+            "not seen to start"
+        );
+        assert!(!registry.apply_player_status(player, Paused));
+        assert!(registry.apply_player_status(player, Playing));
+        assert!(!registry.apply_player_status(player, Playing), "no news");
+
+        // A closed stream is opened again, and that is noticed by itself.
+        assert!(!registry.apply_player_status(player, Paused));
+        registry.apply_transport_state(transport, TransportState::Idle);
+        assert!(!registry.apply_player_status(player, Playing));
     }
 
     #[test]
