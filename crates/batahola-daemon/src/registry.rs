@@ -150,16 +150,26 @@ impl Registry {
     /// Replace every source belonging to `plugin`.
     ///
     /// If an active source disappears, it releases the path — a Bluetooth
-    /// device that unpaired cannot keep holding it.
+    /// device that unpaired cannot keep holding it. One that stays keeps its
+    /// node, too: a changed name or capability does not touch what plays, and
+    /// a node that leaves is reported to [`Self::clear_node`].
     pub fn set_sources(&mut self, plugin: &PluginId, descriptors: Vec<SourceDescriptor>) {
+        let nodes: BTreeMap<SourceId, u32> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| &source.plugin == plugin)
+            .filter_map(|(id, source)| Some((id.clone(), source.node_id?)))
+            .collect();
         self.sources.retain(|_, source| &source.plugin != plugin);
         for descriptor in descriptors {
+            let id = descriptor.source_id();
+            let node_id = nodes.get(&id).copied();
             self.sources.insert(
-                descriptor.source_id(),
+                id,
                 RegisteredSource {
                     plugin: plugin.clone(),
                     descriptor,
-                    node_id: None,
+                    node_id,
                 },
             );
         }
@@ -788,7 +798,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_clears_a_stale_node_id() {
+    fn a_refresh_keeps_the_node_of_a_source_that_stays() {
         let mut registry = registry();
         assert!(registry.set_node(&SourceId::new("bt0"), 42));
         registry.set_sources(
@@ -797,8 +807,18 @@ mod tests {
         );
         assert_eq!(
             registry.source(&SourceId::new("bt0")).unwrap().node_id,
+            Some(42),
+        );
+
+        registry.set_sources(&PluginId::new("bluetooth"), vec![]);
+        registry.set_sources(
+            &PluginId::new("bluetooth"),
+            vec![descriptor("bt0", MixMode::Exclusive)],
+        );
+        assert_eq!(
+            registry.source(&SourceId::new("bt0")).unwrap().node_id,
             None,
-            "a re-announced source has not created its node yet"
+            "a source that is new again has not created its node yet"
         );
     }
 

@@ -2686,6 +2686,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_node_comes_back_after_its_plugin_refreshed_the_sources() {
+        // A phone that turns out to have covers while it plays: the plugin
+        // sends its sources again, then the phone pauses and plays on.
+        const PHONE: &[(&str, &str)] = &[("api.bluez5.address", "AA:BB:CC:DD:EE:FF")];
+        let harness = Harness::new();
+        let query: BTreeMap<String, String> = PHONE
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        harness.add_node(PHONE, 7);
+        harness.state.activate_source("bt0").await.unwrap();
+        harness
+            .state
+            .announce_node_match("bluetooth", "bt0", query)
+            .await;
+
+        let sources = harness
+            .state
+            .list_sources()
+            .await
+            .into_iter()
+            .filter(|source| source.id == "bt0")
+            .collect();
+        harness.state.update_sources("bluetooth", sources).await;
+        assert!(harness.is_attached("bt0").await, "it plays on");
+
+        harness.remove_node(7);
+        harness.state.poll_node_matches().await;
+        assert!(!harness.is_attached("bt0").await);
+        harness.add_node(PHONE, 8);
+        harness.state.poll_node_matches().await;
+        assert!(harness.is_attached("bt0").await);
+        assert_eq!(harness.attaches(), vec![7, 8]);
+    }
+
+    #[tokio::test]
     async fn an_announced_node_is_forgotten_only_if_its_id_is_free() {
         let harness = Harness::new();
         harness.state.activate_source("cast0").await.unwrap();
