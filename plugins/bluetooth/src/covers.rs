@@ -21,13 +21,14 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use batahola_core::TrackMetadata;
 use batahola_ipc::metadata::ARTWORK;
+use futures_util::StreamExt as _;
 use tokio::{
     process::{Child, Command},
     sync::{Notify, watch},
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
-use zbus::{Connection, OwnedVariant, Variant, proxy::CacheProperties};
+use zbus::{Connection, OwnedVariant, Variant, fdo::PropertiesProxy, proxy::CacheProperties};
 
 use crate::{
     bluez::{ObexClient1Proxy, ObexImage1Proxy, ObexTransfer1Proxy},
@@ -42,6 +43,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(25);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(100);
+/// Between two looks at a transfer that says nothing.
+const TRANSFER_POLL: Duration = Duration::from_millis(500);
 /// Before each attempt to open a session. The first leaves the phone time to
 /// set up what it plays through.
 const ATTEMPTS: [Duration; 4] = [
@@ -289,6 +292,7 @@ impl Session {
         tracing::info!("the phone has covers");
 
         let mut last = None;
+        let mut size = None;
         loop {
             // Lost sessions are not announced, and without one the phone stops
             // naming covers: so look whenever there is a new track.
@@ -297,7 +301,7 @@ impl Session {
             if let Some(handle) = handle
                 && last.as_ref() != Some(&handle)
             {
-                match self.fetch(&image, &handle).await {
+                match self.fetch(&image, &handle, &mut size).await {
                     Ok(picture) => self.covers.arrive(&self.player, handle.clone(), picture),
                     Err(err) => tracing::debug!(%err, "no cover for this track"),
                 }
@@ -309,11 +313,30 @@ impl Session {
         }
     }
 
-    async fn fetch(&self, image: &ObexImage1Proxy<'_>, handle: &str) -> anyhow::Result<Picture> {
+    /// Phones offer each cover in the same sizes, so the `known` one of the
+    /// last cover is tried before asking.
+    async fn fetch(
+        &self,
+        image: &ObexImage1Proxy<'_>,
+        handle: &str,
+        known: &mut Option<Size>,
+    ) -> anyhow::Result<Picture> {
+        if let Some(size) = known.take() {
+            match self.transfer(image, handle, Some(&size)).await {
+                Ok(picture) => {
+                    *known = Some(size);
+                    return Ok(picture);
+                }
+                Err(err) => tracing::debug!(%err, "asking for the sizes of the cover"),
+            }
+        }
         let offered = timeout(CALL_TIMEOUT, image.properties(handle)).await??;
         if let Some(size) = choose(&offered) {
             match self.transfer(image, handle, Some(&size)).await {
-                Ok(picture) => return Ok(picture),
+                Ok(picture) => {
+                    *known = Some(size);
+                    return Ok(picture);
+                }
                 Err(err) => tracing::debug!(%err, "taking the small cover"),
             }
         }
@@ -350,6 +373,13 @@ impl Session {
             .cache_properties(CacheProperties::No)
             .build()
             .await?;
+        let mut news = PropertiesProxy::builder(&self.covers.bus)
+            .destination(OBEX_SERVICE)
+            .path(transfer.inner().path().to_owned())
+            .build()
+            .await?
+            .receive_properties_changed()
+            .await?;
         let done = async {
             // Its object goes away at the end, whichever way that was. A
             // picture that failed is removed by obexd.
@@ -362,7 +392,7 @@ impl Session {
                     .await
                     .map_or(0, |file| file.len());
                 ensure!(length <= MAX_BYTES, "the picture is too large");
-                sleep(POLL).await;
+                let _ = timeout(TRANSFER_POLL, news.next()).await;
             }
             Ok(())
         };
