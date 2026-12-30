@@ -10,7 +10,7 @@ use std::{
     path::Path,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -21,7 +21,10 @@ use batahola_core::{
 };
 use batahola_ipc::SourceDescriptor;
 use batahola_plugin::{PluginContext, SourceHandler};
-use tokio::sync::{Mutex, watch};
+use tokio::{
+    sync::{Mutex, watch},
+    time::Instant,
+};
 
 use crate::{
     catalogue, descriptor,
@@ -42,12 +45,23 @@ const RESUME_DELAY: Duration = Duration::from_millis(300);
 /// it was not even playing yet.
 const SETTLE_DELAY: Duration = Duration::from_millis(400);
 
+/// How long to keep trying the first station. After a start the network may
+/// take longer than someone who presses a button.
+const NETWORK_WAIT: Duration = Duration::from_secs(20);
+const NETWORK_RETRY: Duration = Duration::from_millis(500);
+/// How long to wait for an address. While the network comes up, a question can
+/// get lost, and its answer is then waited for much longer than it takes to
+/// ask again.
+const LOOKUP_TIME: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 struct Radio {
     settings: Settings,
     sources: Arc<Sources>,
     library: Library,
     directory: Option<Directory>,
+    /// Whether a station has answered yet, so that the network is there.
+    online: AtomicBool,
 
     /// Set once in [`SourceHandler::started`] — see the note on that method
     /// in `batahola_plugin::handler` for why the other methods do not take
@@ -95,6 +109,27 @@ impl Drop for Turn {
         let _ =
             self.starting
                 .compare_exchange(self.number, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// Wait until the address of the server in `url` can be looked up, or until
+/// `deadline`.
+async fn wait_for_address(url: &str, deadline: Instant) {
+    let Some(host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+    else {
+        return;
+    };
+    let start = Instant::now();
+    while Instant::now() < deadline {
+        let lookup = tokio::net::lookup_host((host.as_str(), 0));
+        if let Ok(Ok(_)) = tokio::time::timeout(LOOKUP_TIME, lookup).await {
+            tracing::info!(%host, waited = ?start.elapsed(), "the network is there");
+            return;
+        }
+        tracing::debug!(%host, "no address yet");
+        tokio::time::sleep(NETWORK_RETRY).await;
     }
 }
 
@@ -180,6 +215,30 @@ impl Radio {
         }
     }
 
+    /// Like [`Self::prepare`], but until the first station has answered, wait
+    /// for the network for up to `patience`.
+    async fn prepare_patiently(&self, station: Station, patience: Duration) -> Result<Prepared> {
+        let deadline = Instant::now() + patience;
+        loop {
+            if !self.online.load(Ordering::Relaxed) {
+                wait_for_address(&station.url, deadline).await;
+            }
+            match self.prepare(station.clone()).await {
+                Ok(prepared) => {
+                    self.online.store(true, Ordering::Relaxed);
+                    return Ok(prepared);
+                }
+                Err(error) if self.online.load(Ordering::Relaxed) || Instant::now() >= deadline => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    tracing::info!(%error, "the network may not be up yet; trying again");
+                }
+            }
+            tokio::time::sleep(NETWORK_RETRY).await;
+        }
+    }
+
     /// End the turn under way, if any.
     fn interrupt(&self) {
         self.turns.send_modify(|last| *last += 1);
@@ -222,7 +281,10 @@ impl Radio {
         let playing = session
             .as_ref()
             .is_some_and(|session| !session.is_stopped());
-        let Some(prepared) = turn.unless_over(self.prepare(station)).await else {
+        let Some(prepared) = turn
+            .unless_over(self.prepare_patiently(station, NETWORK_WAIT))
+            .await
+        else {
             tracing::info!(station = %name, "something else was chosen meanwhile");
             return Ok(());
         };
@@ -288,6 +350,7 @@ impl RadioHandler {
             radio: Arc::new(Radio {
                 directory: Directory::new(&settings),
                 library: Library::open(state.join("stations.json")),
+                online: AtomicBool::new(false),
                 settings,
                 sources,
                 ctx: OnceLock::new(),
@@ -606,6 +669,27 @@ mod tests {
         let handler = radio("idle");
         assert!(handler.stop(&source()).await.is_ok());
         assert!(handler.deactivate(&source()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn only_the_first_station_is_tried_again() {
+        let radio = radio("network").radio;
+        // Nothing listens there any more.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let station = Station {
+            url: format!("http://{}/", gone.local_addr().unwrap()),
+            ..crate::library::tests::station("gone", "Gone")
+        };
+        drop(gone);
+        let took = async |patience| {
+            let start = Instant::now();
+            let result = radio.prepare_patiently(station.clone(), patience).await;
+            assert!(result.is_err());
+            start.elapsed()
+        };
+        assert!(took(Duration::from_millis(600)).await >= Duration::from_millis(600));
+        radio.online.store(true, Ordering::Relaxed);
+        assert!(took(Duration::from_secs(20)).await < Duration::from_secs(5));
     }
 
     #[tokio::test]
