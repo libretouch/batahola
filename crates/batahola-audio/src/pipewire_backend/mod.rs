@@ -58,7 +58,11 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -530,6 +534,9 @@ fn on_global(
         _ => {}
     }
 }
+
+/// How often to ask a card for its routes until it has answered.
+const ROUTE_RETRY: Duration = Duration::from_millis(500);
 
 /// Ask the sink's card for its routes, now that it is known which card that is.
 ///
@@ -1121,6 +1128,27 @@ fn run(
                     &cmd_state,
                     sink_rate,
                 );
+            });
+
+            // While the system starts, the card can have no route yet when its
+            // sink appears, so ask until it has one. A thread keeps the time,
+            // as the loop's own timers fail on 32-bit systems with 64-bit time.
+            let (tick, ticks) = pipewire::channel::channel::<()>();
+            let route_state = Rc::clone(&state);
+            let found = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&found);
+            let _ticks = ticks.attach(main_loop.loop_(), move |()| {
+                let state = route_state.borrow();
+                if state.output_route.is_some() {
+                    found.store(true, Ordering::Relaxed);
+                } else {
+                    ask_for_sink_routes(&state);
+                }
+            });
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) && tick.send(()).is_ok() {
+                    thread::sleep(ROUTE_RETRY);
+                }
             });
 
             main_loop.run();
