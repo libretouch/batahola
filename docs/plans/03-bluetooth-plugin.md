@@ -130,3 +130,33 @@ Keep D-Bus calls in a thin layer over these.
 binary starts, connects to both buses, and logs discovered devices. It will
 fail to register if no daemon is running — that is expected and the SDK retries
 with backoff.
+
+## LE Audio
+
+LE Audio needs a controller with isochronous channels (Bluetooth 5.2) and
+BlueZ's experimental interfaces. To this plugin it is another kind of
+`MediaTransport1`, told by its `UUID`; the node has the same
+`api.bluez5.address`. What differs:
+
+- The transport only exists while there is something to hear. A phone that has
+  used LE Audio stays a source until it disconnects.
+- `Volume` goes up to 255, and is the volume control service of *this* end. A
+  transport that appears is given the volume; only later changes are the
+  phone's.
+- Transport control and metadata come from the media control service
+  (`mcp_gmcs/playerN`). An AVRCP player of the same phone is ignored then.
+- The position can be set, if `BlueZ` offers `Position` as writable. BlueZ 5.86
+  does not without a patch; AVRCP has nothing of the kind.
+- There are no covers.
+
+Tried with an Android phone and a USB stick: playback, volume, transport
+control and seeking work. The phone sends both channels in one stream at 48 kHz.
+Another phone might send left and right as two streams, which would be two
+nodes.
+
+It is experimental: data from the stick can stop arriving, which ends the
+connection. The cause is not known. Nothing reached BlueZ during that time, so
+it is not in the plugin.
+
+To be found and connected to, this end has to announce the Audio Stream Control
+Service over LE. That is not up to this plugin.

@@ -1,6 +1,6 @@
-//! Bluetooth A2DP source plugin.
+//! Bluetooth audio source plugin.
 //!
-//! A phone connects over A2DP and becomes a playable, AVRCP-controllable
+//! A phone connects over A2DP or LE Audio and becomes a playable, controllable
 //! Batahola source. This process carries no audio itself — PipeWire's
 //! bluez5 module creates the node, and this plugin only names it (via
 //! [`batahola_plugin::PluginContext::announce_node_match`]/[`push::DaemonPush::announce_node_match`])

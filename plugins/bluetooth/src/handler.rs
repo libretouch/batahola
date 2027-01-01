@@ -31,7 +31,8 @@ use crate::{
     covers::Covers,
     model::{
         DEVICE_INTERFACE, DeviceRegistry, DeviceState, PropMap, TransportState,
-        affects_source_list, cover_from_bluez, diff_playable, status_from_avrcp, track_from_bluez,
+        affects_source_list, cover_from_bluez, diff_playable, is_media_control, status_from_avrcp,
+        track_from_bluez,
     },
     push::DaemonPush,
     recent::Recent,
@@ -49,8 +50,12 @@ const ACTIVATION_SETTLES: Duration = Duration::from_millis(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long after connecting the phone's audio, and then its player, may take.
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a phone may take to say that it has moved.
+const SEEK_TIMEOUT: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const ABSOLUTE_VOLUME_MAX: u16 = 127;
+/// The same for the volume control service that comes with LE Audio.
+const LE_VOLUME_MAX: u16 = 255;
 
 fn unsupported(source: &SourceId, capability: &'static str) -> CoreError {
     CoreError::Unsupported {
@@ -125,6 +130,9 @@ pub struct BluetoothHandler {
     connecting: Arc<Mutex<Option<String>>>,
     /// The volume the phone is still to be given.
     owed_volume: Arc<Mutex<Option<OwedVolume>>>,
+    /// The volume a source should have. An LE Audio transport that appears is
+    /// told, as there may have been none when the daemon said it.
+    wanted_volume: Arc<Mutex<Option<(SourceId, f64)>>>,
     covers: Covers,
 }
 
@@ -141,6 +149,7 @@ impl BluetoothHandler {
             registry: Arc::new(Mutex::new(registry)),
             connecting: Arc::new(Mutex::new(None)),
             owed_volume: Arc::new(Mutex::new(None)),
+            wanted_volume: Arc::new(Mutex::new(None)),
             transports: Arc::new(Mutex::new(HashMap::new())),
             registrations: Arc::new(watch_channel::Sender::new(0)),
         }
@@ -233,9 +242,12 @@ impl BluetoothHandler {
         for (path, interfaces) in objects {
             for (interface, props) in interfaces {
                 match interface.as_str() {
-                    PLAYER_INTERFACE => self.handle_player_change(path.as_str(), props).await,
+                    PLAYER_INTERFACE => {
+                        self.look_at_player(path.as_str()).await;
+                        self.handle_player_change(path.as_str(), props).await;
+                    }
                     TRANSPORT_INTERFACE => {
-                        self.handle_transport_change(path.as_str(), props).await;
+                        self.handle_transport_added(path.as_str(), props).await;
                     }
                     _ => {}
                 }
@@ -456,6 +468,9 @@ impl BluetoothHandler {
         {
             self.covers.open(player_path, &address, port);
         }
+        if !self.registry.lock().await.is_player_used(player_path) {
+            return;
+        }
 
         if let Some(status) = changed
             .get("Status")
@@ -544,12 +559,90 @@ impl BluetoothHandler {
                     Err(err) => tracing::warn!(%err, %source, "the phone did not take the volume"),
                 }
             }
-            let volume =
-                f64::from(volume.min(ABSOLUTE_VOLUME_MAX)) / f64::from(ABSOLUTE_VOLUME_MAX);
+            let low_energy = self.registry.lock().await.is_low_energy(transport_path);
+            let volume = from_steps(volume, low_energy);
+            *self.wanted_volume.lock().await = Some((source.clone(), volume));
             if let Err(err) = self.push.report_volume(&source, volume).await {
                 tracing::warn!(%err, %source, "report_volume failed");
             }
         }
+    }
+
+    /// Take in a transport that has just appeared.
+    async fn handle_transport_added(&self, path: &str, props: &PropMap) {
+        let uuid = props
+            .get("UUID")
+            .and_then(|value| value.try_clone().ok())
+            .and_then(|value| String::try_from(value).ok())
+            .unwrap_or_default();
+        let (low_energy, player, source) = {
+            let mut registry = self.registry.lock().await;
+            registry.upsert_transport(path);
+            let is_new = registry.apply_transport_uuid(path, &uuid);
+            let device = registry.device_for_transport(path);
+            let source = device.map(|(_, device)| device.source_id());
+            let player = device
+                .filter(|_| is_new)
+                .and_then(|(device, _)| registry.player_for_device(device))
+                .map(str::to_owned);
+            (registry.is_low_energy(path), player, source)
+        };
+        if !low_energy {
+            return self.handle_transport_change(path, props).await;
+        }
+
+        if let Some(player) = player {
+            // Nobody listened to this one so far.
+            match self.player_properties(&player).await {
+                Ok(props) => self.handle_player_change(&player, &props).await,
+                Err(err) => tracing::debug!(%err, "cannot read the player"),
+            }
+        }
+        let Some(source) = source else { return };
+        // The volume it comes with is not the phone's but one that BlueZ
+        // keeps for this end, which starts anywhere. So it is not taken over
+        // but set.
+        let wanted = self.wanted_volume.lock().await.clone();
+        if let Some((_, volume)) = wanted.filter(|(wanted, _)| *wanted == source)
+            && let Err(err) = self.write_volume(path, to_steps(volume, true)).await
+        {
+            tracing::debug!(%err, %source, "the phone did not take the volume");
+        }
+        self.handle_transport_state(path, &source, props).await;
+    }
+
+    /// Find out whether the position of a player can be set. LE Audio has that,
+    /// but `BlueZ` itself does not offer it as of 5.86.
+    async fn look_at_player(&self, path: &str) {
+        if !is_media_control(path) {
+            return;
+        }
+        let xml = async {
+            zbus::fdo::IntrospectableProxy::builder(&self.system_bus)
+                .destination(BLUEZ_SERVICE)
+                .path(path.to_owned())
+                .build()
+                .await?
+                .introspect()
+                .await
+                .map_err(zbus::Error::from)
+        };
+        match xml.await {
+            Ok(xml) if position_is_writable(&xml) => {
+                self.registry.lock().await.set_seekable(path);
+            }
+            Ok(_) => {}
+            Err(err) => tracing::debug!(%err, "cannot look at the player"),
+        }
+    }
+
+    async fn player_properties(&self, path: &str) -> anyhow::Result<PropMap> {
+        let proxy = zbus::fdo::PropertiesProxy::builder(&self.system_bus)
+            .destination(BLUEZ_SERVICE)
+            .path(path.to_owned())
+            .build()
+            .await?;
+        Ok(proxy.get_all(PLAYER_INTERFACE.try_into()?).await?)
     }
 
     /// Track `MediaTransport1.State` and claim the audio path on the edge
@@ -725,12 +818,13 @@ impl SourceHandler for BluetoothHandler {
     }
 
     async fn set_volume(&self, source: &SourceId, volume: Volume) -> CoreResult<()> {
+        *self.wanted_volume.lock().await = Some((source.clone(), f64::from(volume.get())));
         let path = self
             .transport_path_for_source(source)
             .await
             .ok_or_else(|| unsupported(source, "set_volume"))?;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let absolute = (volume.get() * f32::from(ABSOLUTE_VOLUME_MAX)).round() as u16;
+        let low_energy = self.registry.lock().await.is_low_energy(&path);
+        let absolute = to_steps(f64::from(volume.get()), low_energy);
         // Before the attempt: the phone may announce its volume meanwhile.
         *self.owed_volume.lock().await = Some(OwedVolume {
             transport: path.clone(),
@@ -744,6 +838,27 @@ impl SourceHandler for BluetoothHandler {
         Ok(())
     }
 
+    async fn seek(&self, source: &SourceId, position: Duration) -> CoreResult<()> {
+        let refused = || unsupported(source, "seek");
+        let path = self
+            .player_path_for_source(source)
+            .await
+            .ok_or_else(refused)?;
+        let player = self.player_proxy(&path).await.map_err(|_| refused())?;
+        let target = u32::try_from(position.as_millis()).map_err(|_| refused())?;
+        if let Err(err) = player.set_position(target).await {
+            tracing::debug!(%err, %source, "the phone does not seek");
+            return Err(refused());
+        }
+        // The daemon asks for the position next, so let the phone get there.
+        wait_until(SEEK_TIMEOUT, async || {
+            let now = player.position().await;
+            now.is_ok_and(|now| now.abs_diff(target) < 2000)
+        })
+        .await;
+        Ok(())
+    }
+
     async fn position(&self, source: &SourceId) -> CoreResult<Duration> {
         let Some(path) = self.player_path_for_source(source).await else {
             return Ok(Duration::ZERO);
@@ -753,6 +868,34 @@ impl SourceHandler for BluetoothHandler {
         };
         let ms = proxy.position().await.unwrap_or(0);
         Ok(Duration::from_millis(u64::from(ms)))
+    }
+}
+
+/// Whether the introspection data of a player says that one can set where it is.
+fn position_is_writable(xml: &str) -> bool {
+    xml.split("<property ")
+        .filter_map(|rest| rest.split('>').next())
+        .any(|property| {
+            property.contains("name=\"Position\"") && property.contains("access=\"readwrite\"")
+        })
+}
+
+/// A volume from 0 to 1 in the steps of a transport.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn to_steps(volume: f64, low_energy: bool) -> u16 {
+    (volume.clamp(0.0, 1.0) * f64::from(volume_max(low_energy))).round() as u16
+}
+
+fn from_steps(steps: u16, low_energy: bool) -> f64 {
+    let max = volume_max(low_energy);
+    f64::from(steps.min(max)) / f64::from(max)
+}
+
+const fn volume_max(low_energy: bool) -> u16 {
+    if low_energy {
+        LE_VOLUME_MAX
+    } else {
+        ABSOLUTE_VOLUME_MAX
     }
 }
 
@@ -931,11 +1074,11 @@ async fn watch_inner(handler: &BluetoothHandler) -> anyhow::Result<()> {
                         }
                         PLAYER_INTERFACE => {
                             handler.registry.lock().await.upsert_player(path.clone());
+                            handler.look_at_player(&path).await;
                             handler.handle_player_change(&path, &owned).await;
                         }
                         TRANSPORT_INTERFACE => {
-                            handler.registry.lock().await.upsert_transport(path.clone());
-                            handler.handle_transport_change(&path, &owned).await;
+                            handler.handle_transport_added(&path, &owned).await;
                         }
                         _ => {}
                     }
@@ -1008,6 +1151,32 @@ mod tests {
     use super::*;
 
     const TRANSPORT: &str = "/org/bluez/hci0/dev_1/fd0";
+
+    #[test]
+    fn a_position_that_can_be_set_is_recognised() {
+        let xml = |access: &str| {
+            format!(
+                "<interface name=\"org.bluez.MediaPlayer1\">\
+                 <property name=\"Repeat\" type=\"s\" access=\"readwrite\"></property>\
+                 <property name=\"Position\" type=\"u\" access=\"{access}\"></property></interface>"
+            )
+        };
+        assert!(position_is_writable(&xml("readwrite")));
+        assert!(!position_is_writable(&xml("read")));
+        assert!(!position_is_writable(""));
+    }
+
+    #[test]
+    fn the_volume_has_the_steps_of_the_transport() {
+        for (low_energy, max) in [(false, 127), (true, 255)] {
+            assert_eq!(to_steps(0.0, low_energy), 0);
+            assert_eq!(to_steps(1.0, low_energy), max);
+            for steps in 0..=max {
+                assert_eq!(to_steps(from_steps(steps, low_energy), low_energy), steps);
+            }
+        }
+        assert!((from_steps(300, true) - 1.0).abs() < f64::EPSILON);
+    }
 
     fn owed(since: Instant) -> OwedVolume {
         OwedVolume {
