@@ -189,7 +189,12 @@ impl DeviceState {
     /// as can be known: the feature bits of a player are the same for every
     /// app on Android, whether the app can skip or not.
     #[must_use]
-    pub fn descriptor(&self, available: bool, player: PlayerKind) -> SourceDescriptor {
+    pub fn descriptor(
+        &self,
+        available: bool,
+        player: PlayerKind,
+        low_energy: bool,
+    ) -> SourceDescriptor {
         let mut capabilities = SourceCapabilities::PLAY
             | SourceCapabilities::PAUSE
             | SourceCapabilities::OWN_VOLUME
@@ -201,8 +206,10 @@ impl DeviceState {
         capabilities.set(SourceCapabilities::SEEK, player == PlayerKind::Seekable);
         capabilities.set(SourceCapabilities::DISCONNECTED, !available);
 
+        // What phones send: with LE Audio, music comes at 48 kHz.
+        let rate = if low_energy { 48_000 } else { 44_100 };
         let format = StreamFormat {
-            rate: SampleRate::new(44_100).expect("44100 Hz is within the supported range"),
+            rate: SampleRate::new(rate).expect("both rates are within the supported range"),
             channels: ChannelLayout::Stereo,
             sample_format: SampleFormat::F32,
             // The single most important field on this descriptor: the
@@ -632,7 +639,13 @@ impl DeviceRegistry {
     pub fn sources(&self) -> Vec<SourceDescriptor> {
         self.offered()
             .into_iter()
-            .map(|(path, state, available)| state.descriptor(available, self.player_kind(path)))
+            .map(|(path, state, available)| {
+                state.descriptor(
+                    available,
+                    self.player_kind(path),
+                    self.low_energy.contains(path),
+                )
+            })
             .collect()
     }
 
@@ -642,7 +655,9 @@ impl DeviceRegistry {
         self.offered()
             .into_iter()
             .filter(|(path, _, available)| *available && Some(*path) != except)
-            .map(|(path, state, _)| state.descriptor(true, self.player_kind(path)))
+            .map(|(path, state, _)| {
+                state.descriptor(true, self.player_kind(path), self.low_energy.contains(path))
+            })
             .collect()
     }
 }
@@ -817,7 +832,7 @@ mod tests {
         let state = DeviceState::from_properties(&device_props());
         assert!(state.is_playable());
 
-        let descriptor = state.descriptor(true, PlayerKind::Skips);
+        let descriptor = state.descriptor(true, PlayerKind::Skips, false);
         let caps = descriptor.capabilities();
         assert!(caps.contains(SourceCapabilities::PLAY));
         assert!(caps.contains(SourceCapabilities::PAUSE));
@@ -838,7 +853,8 @@ mod tests {
         // `ClockClass::RemoteClocked`'s own docs.
         let state = DeviceState::from_properties(&device_props());
         let format =
-            StreamFormat::try_from(state.descriptor(true, PlayerKind::Skips).format).unwrap();
+            StreamFormat::try_from(state.descriptor(true, PlayerKind::Skips, false).format)
+                .unwrap();
         assert_eq!(format.clock, ClockClass::RemoteClocked);
     }
 
@@ -1259,7 +1275,9 @@ mod tests {
         registry.apply_transport_uuid("/a/fd0", A2DP_SOURCE_UUID);
         assert!(registry.sources().is_empty());
         registry.apply_transport_uuid("/a/fd1", LE_AUDIO_SINK_UUID);
-        assert_eq!(registry.sources().len(), 1);
+        let sources = registry.sources();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].format.rate, 48_000);
     }
 
     #[test]

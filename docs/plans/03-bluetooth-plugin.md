@@ -149,5 +149,14 @@ BlueZ's experimental interfaces. To this plugin it is another kind of
   does not without a patch; AVRCP has nothing of the kind.
 - There are no covers.
 
-This has not been tried with a phone yet. In particular, a phone might send
-left and right as two streams, which would be two nodes.
+Tried with an Android phone and a USB stick: playback, volume, transport
+control and seeking work. The phone sends both channels in one stream at 48 kHz.
+Another phone might send left and right as two streams, which would be two
+nodes.
+
+It is experimental: data from the stick can stop arriving, which ends the
+connection. The cause is not known. Nothing reached BlueZ during that time, so
+it is not in the plugin.
+
+To be found and connected to, this end has to announce the Audio Stream Control
+Service over LE. That is not up to this plugin.
